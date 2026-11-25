@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.cache.spectrum import (
     target_audio_video_span,
 )
 from sglang.multimodal_gen.runtime.distributed import (
+    get_local_torch_device,
     get_tp_world_size,
     tensor_model_parallel_all_gather,
 )
@@ -2207,6 +2208,18 @@ def _h3_checkpoint_is_quantized(quant_config: QuantizationConfig | None) -> bool
     return True if flag is None else bool(getattr(quant_config, flag, True))
 
 
+def _adaln_table_device(weights_device: torch.device) -> torch.device:
+    """Where the AdaLN table lives: the compute device, not where the DiT weights sit at load.
+
+    With CPU or layerwise offload the DiT is loaded on the CPU and moved to the
+    accelerator per request; the table is not part of that move and is used
+    on this rank's device (CUDA or MPS alike).
+    """
+    if weights_device.type != "cpu":
+        return weights_device
+    return get_local_torch_device()
+
+
 class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin):
     _aliases = (
         "MiniMaxH3Transformer3DModel",
@@ -2316,6 +2329,12 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
 
             cache.build(step_timesteps, embed=embed, keys=keys)
         return cache.resolve_slots(step_timesteps, keys=keys)
+
+    @property
+    def adaln_cache(self) -> MiniMaxH3AdalnCache | None:
+        """The precomputed AdaLN table, or None (adaln_proj stays resident)."""
+        holder = self.__dict__.get("_adaln_cache_holder")
+        return holder[0] if holder else None
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:
         if self._adaln_precomputed:
@@ -2594,7 +2613,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         pdd_heads = envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS
         if pdd_heads:
             self.final_layer.load_pdd_fused_heads(pdd_heads)
-        self.adaln_cache = (
+        # Kept out of the module tree: the table is derived data that lives on the
+        # compute device whatever the DiT's own placement (CPU offload, layerwise
+        # offload, FSDP) does with the DiT's parameters and buffers.
+        self._adaln_cache_holder = (
             MiniMaxH3AdalnCache(
                 arch,
                 path=adaln_cache_path,
@@ -2606,7 +2628,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 precision=adaln_precision,
             )
             if self._adaln_precomputed
-            else None
+            else None,
         )
         if self.adaln_cache is not None:
             for index, block in enumerate(self.blocks):
@@ -2775,7 +2797,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 f"rope.inv_freq must stay fp32 after load, got {rope_inv_freq.dtype}."
             )
         if self.adaln_cache is not None:
-            self.adaln_cache.load(self.video_patch_proj.weight.device)
+            self.adaln_cache.load(
+                _adaln_table_device(self.video_patch_proj.weight.device)
+            )
 
     def _time_embedding(self, timesteps: torch.Tensor) -> torch.Tensor:
         if self.adaln_t_table is None:
