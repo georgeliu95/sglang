@@ -350,7 +350,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # direct-entry: direct, with the table per (plan, timestep, token type)
     #   entry: only the pairs a request's tokens use stay on the device (t2va: 3
     #   of 6 per plan). An export run writes a format-3 sidecar.
-    # Default checkpoint.
+    # Default checkpoint; direct-entry under SGLANG_H3_GB10_DELIVERY=1.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": _lazy_str(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE"
     ),
@@ -366,8 +366,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   load and closed after each build's exchange. gloo: the build's own Gloo
     #   group (on Spark the 10 GbE management NIC unless GLOO_SOCKET_IFNAME says
     #   otherwise). auto: rdma when every rank can use it, else gloo.
-    # Default off. Needs a direct mode; not used with data or tensor
-    # parallelism (the startup summary says why).
+    # Default off; auto under SGLANG_H3_GB10_DELIVERY=1. Needs a direct mode;
+    # not used with data or tensor parallelism (the startup summary says why).
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": _lazy_str(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE"
     ),

@@ -60,18 +60,26 @@ def _adaln_choice(name: str, kind: type[Enum], default: Enum) -> Enum:
 def minimax_h3_adaln_options() -> MiniMaxH3AdalnOptions:
     """The online AdaLN build options, from their two environment variables.
 
-    Unset, they are checkpoint / off. A pair that cannot work together is an
-    error rather than one silently overriding the other.
+    Unset, they are checkpoint / off, or direct-entry / auto under the GB10
+    delivery profile (SGLANG_H3_GB10_DELIVERY=1), where the online build is
+    the fallback behind a prebuilt sidecar. An explicit value always wins; a
+    pair that cannot work together is an error rather than one silently
+    overriding the other.
     """
+    delivery = os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
     online = _adaln_choice(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
         MiniMaxH3AdalnOnline,
-        MiniMaxH3AdalnOnline.CHECKPOINT,
+        MiniMaxH3AdalnOnline.DIRECT_ENTRY
+        if delivery
+        else MiniMaxH3AdalnOnline.CHECKPOINT,
     )
     share = _adaln_choice(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
         MiniMaxH3AdalnShare,
-        MiniMaxH3AdalnShare.OFF,
+        MiniMaxH3AdalnShare.AUTO
+        if delivery and online is not MiniMaxH3AdalnOnline.CHECKPOINT
+        else MiniMaxH3AdalnShare.OFF,
     )
     if (
         online is MiniMaxH3AdalnOnline.CHECKPOINT

@@ -846,6 +846,7 @@ def test_online_options_resolve_as_a_pair(monkeypatch):
     )
 
     for key in (
+        "SGLANG_H3_GB10_DELIVERY",
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
     ):
@@ -857,6 +858,17 @@ def test_online_options_resolve_as_a_pair(monkeypatch):
         False,
         False,
     )
+    monkeypatch.setenv("SGLANG_H3_GB10_DELIVERY", "1")
+    o = minimax_h3_adaln_options()
+    assert (o.online, o.share, o.direct, o.entry) == (
+        Online.DIRECT_ENTRY,
+        Share.AUTO,
+        True,
+        True,
+    )
+    # An explicit value wins; checkpoint keeps the share off by default.
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "checkpoint")
+    assert minimax_h3_adaln_options().share is Share.OFF
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE", "gloo")
     with pytest.raises(
         ValueError, match="SHARE=gloo shares the direct online AdaLN build"
