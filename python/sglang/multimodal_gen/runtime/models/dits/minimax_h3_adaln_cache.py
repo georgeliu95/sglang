@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import struct
+import time
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Callable
@@ -17,6 +18,7 @@ from safetensors.torch import safe_open
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3DiTArchConfig,
+    minimax_h3_adaln_options,
 )
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
@@ -31,6 +33,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget i
     HOST_RESERVE_FRACTION,
     MIN_HOST_RESERVE_BYTES,
     host_memory_available_bytes,
+)
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_io import (
+    StagedDirectReader,
+    TensorExtent,
+    index_safetensors,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -398,6 +405,42 @@ def _all_ranks_min(value: int) -> int:
     return int(probe.item())
 
 
+# Plans per batched GEMM for two-timestep plans, largest first. cuBLAS picks
+# kernels by M; against the runtime's M == 2, M == 4/8/16/64/96 were found
+# bit-identical and M == 32 not (see build()), so 16-plan batches are skipped.
+_BATCHED_PLAN_COUNTS = (48, 32, 8, 4, 2, 1)
+
+
+def _drain(stream: torch.cuda.Stream) -> None:
+    """Wait for work already queued on stream before a failed build gives its buffers back.
+
+    A failure can leave copies into slots or out of pinned staging in flight;
+    releasing those for the next build while they run would let them land in
+    the next build's data. A CUDA error here is the one already being raised.
+    """
+    try:
+        stream.synchronize()
+    except Exception:
+        pass
+
+
+def _gemm_jobs(
+    slots: list[tuple[int, int, torch.Tensor]], *, batched: bool
+) -> list[list[tuple[int, int, torch.Tensor]]]:
+    """Group plans into GEMMs: one per plan, or batches of two-timestep plans."""
+    if not batched:
+        return [[entry] for entry in slots]
+    pairs = [entry for entry in slots if entry[1] == 2]
+    jobs = [[entry] for entry in slots if entry[1] != 2]
+    position = 0
+    while position < len(pairs):
+        remaining = len(pairs) - position
+        count = next(n for n in _BATCHED_PLAN_COUNTS if n <= remaining)
+        jobs.append(pairs[position : position + count])
+        position += count
+    return jobs
+
+
 class MiniMaxH3AdalnCache(nn.Module):
     """Precomputed AdaLN outputs for fixed FP32 timestep plans."""
 
@@ -457,9 +500,35 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.stats = MiniMaxH3AdalnCacheStats()
         self.rebuilds = 0
         self._step_block_params: tuple[tuple[torch.Tensor, ...], ...] | None = None
+        # Direct online build (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct*):
+        # a staging reader kept from load() so no pinned memory is allocated
+        # while serving, and the checkpoint's tensor index.
+        self._reader: StagedDirectReader | None = None
+        self._weight_index: dict[str, TensorExtent] | None = None
+        # None until the first batched build checked itself against per-plan GEMMs.
+        self._batched_ok: bool | None = None
+
+    def _direct_build(self, device: torch.device) -> bool:
+        """Whether the online build reads with O_DIRECT (ONLINE=direct)."""
+        return device.type == "cuda" and minimax_h3_adaln_options().direct
+
+    @staticmethod
+    def _staging_bytes() -> int:
+        from sglang.multimodal_gen import envs
+
+        return max(1, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB) << 20
 
     def load(self, device: torch.device) -> None:
         if self.path is None:
+            options = minimax_h3_adaln_options()
+            if options.direct and get_tp_world_size() > 1:
+                raise ValueError(
+                    f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE={options.online.value} "
+                    f"builds with tensor parallelism 1 only (tp is "
+                    f"{get_tp_world_size()}): its ranks would need to agree on every "
+                    "local read before their gathers. Use ONLINE=checkpoint with "
+                    "tensor parallelism"
+                )
             self._allocate(device)
             if self.host_cache_bytes > 0:
                 self._host_tier = MiniMaxH3AdalnHostTier(
@@ -470,6 +539,16 @@ class MiniMaxH3AdalnCache(nn.Module):
                     device=device,
                 )
                 self._host_tier.stats = self.stats
+            if self._direct_build(device):
+                # Allocated at load, with the rest of the long-lived memory,
+                # rather than as pinned memory under a request.
+                self._reader = StagedDirectReader(
+                    chunk_bytes=self._staging_bytes(), device=device
+                )
+                logger.info(
+                    "MiniMax H3 AdaLN online build: direct I/O with %.0f MiB pinned staging",
+                    self._reader.pinned_bytes / 2**20,
+                )
             return
         if not os.path.isfile(self.path):
             raise ValueError(f"MiniMax H3 AdaLN cache does not exist: {self.path}")
@@ -631,17 +710,10 @@ class MiniMaxH3AdalnCache(nn.Module):
                 self._host_tier.register_group(group_key=group_key, keys=wanted)
                 return
 
-        device = self.block_params.device
-        pending_slots = self._allocate_slots(wanted=wanted, missing=missing)
-        slots = []
-        for key, timesteps in missing.items():
-            slot = pending_slots[key]
-            adaln_input = embed(timesteps.to(device))
-            if self.precision == "fp32":
-                # Compute the projections in fp32 once; the slab stays bf16.
-                adaln_input = adaln_input.float()
-            slots.append((slot, timesteps.numel(), adaln_input))
-            self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
+        device = self.plan_lengths.device
+        pending_slots, slots = self._prepare_slots(
+            wanted=wanted, missing=missing, embed=embed, device=device
+        )
 
         # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
         # output features and all-gathers afterwards. The rebuild has to do the
@@ -651,23 +723,87 @@ class MiniMaxH3AdalnCache(nn.Module):
         tp_size = get_tp_world_size()
         tp_rank = get_tp_rank() if tp_size > 1 else 0
 
+        began = time.perf_counter()
+        report: dict | None = None
         try:
             with _fp32_gemm_guard(enabled=self.precision == "fp32", device=device):
-                self._project_plans_from_checkpoint(
-                    slots, tp_size=tp_size, tp_rank=tp_rank, device=device
-                )
+                if self._reader is not None:
+                    after = torch.cuda.Event()
+                    after.record(torch.cuda.current_stream(device))
+                    done, report = self._project_plans_direct(
+                        slots,
+                        tp_size=tp_size,
+                        tp_rank=tp_rank,
+                        device=device,
+                        after=after,
+                    )
+                    torch.cuda.current_stream(device).wait_event(done)
+                    done.synchronize()
+                else:
+                    self._project_plans_from_checkpoint(
+                        slots, tp_size=tp_size, tp_rank=tp_rank, device=device
+                    )
         except BaseException:
             # The pending slots never became visible (their lengths stayed
             # zero); hand them back so a retry does not leak capacity.
             self._free_slots.extend(pending_slots.values())
             raise
 
+        self._commit(
+            wanted=wanted, missing=missing, assignments=pending_slots, slots=slots
+        )
+        if report is not None:
+            logger.info(
+                "MiniMax H3 AdaLN build at denoise start: %d plan(s) in %.2f s; %s",
+                len(missing),
+                time.perf_counter() - began,
+                self._describe_build(report),
+            )
+
+    def _prepare_slots(
+        self,
+        *,
+        wanted: dict[tuple[int, ...], torch.Tensor],
+        missing: dict[tuple[int, ...], torch.Tensor],
+        embed: Callable[[torch.Tensor], torch.Tensor],
+        device: torch.device,
+    ) -> tuple[dict[tuple[int, ...], int], list[tuple[int, int, torch.Tensor]]]:
+        """Reserve hidden slots for the missing plans and embed their timesteps.
+
+        Returns the new slot assignments and (slot, length, input) per plan to
+        project.
+        """
+        assignments = self._allocate_slots(wanted=wanted, missing=missing)
+        slots = []
+        try:
+            for key, timesteps in missing.items():
+                slot = assignments[key]
+                adaln_input = embed(timesteps.to(device))
+                if self.precision == "fp32":
+                    # Compute the projections in fp32 once; the slab stays bf16.
+                    adaln_input = adaln_input.float()
+                slots.append((slot, timesteps.numel(), adaln_input))
+                self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
+        except BaseException:
+            self._free_slots.extend(assignments.values())
+            raise
+        return assignments, slots
+
+    def _commit(
+        self,
+        *,
+        wanted: dict[tuple[int, ...], torch.Tensor],
+        missing: dict[tuple[int, ...], torch.Tensor],
+        assignments: dict[tuple[int, ...], int],
+        slots: list[tuple[int, int, torch.Tensor]],
+    ) -> None:
+        """Make freshly projected plans visible (lengths last) and back them up."""
         for slot, length, _ in slots:
             self.plan_lengths[slot] = length
         # Commit host metadata only after every layer has been written. If a
         # checkpoint read or projection raises, the zero-length slots remain
         # invisible and a later request can retry the rebuild.
-        self._slots.update(pending_slots)
+        self._slots.update(assignments)
         self.rebuilds += 1
         self.stats.built_plans += len(missing)
         logger.debug(
@@ -679,13 +815,249 @@ class MiniMaxH3AdalnCache(nn.Module):
         )
         if self._host_tier is not None:
             self._host_tier.store_group(
-                group_key=group_key,
+                group_key=tuple(wanted),
                 entries={
                     key: (self._slots[key], wanted[key].numel()) for key in wanted
                 },
                 block_params=self.block_params,
                 final_params=self.final_params,
             )
+
+    @staticmethod
+    def _describe_build(report: dict) -> str:
+        return (
+            f"projected {report['layers']} layers, read {report['read']}; "
+            f"{report['gemms']} GEMM(s) per layer"
+            f"{' (batched, checked bit-exact)' if report['batched'] else ''}"
+        )
+
+    # -- direct-I/O build pipeline ---------------------------------------------------------------
+
+    def _project_plans_direct(
+        self,
+        slots: list[tuple[int, int, torch.Tensor]],
+        *,
+        tp_size: int,
+        tp_rank: int,
+        device: torch.device,
+        after: torch.cuda.Event | None,
+    ) -> tuple[torch.cuda.Event, dict]:
+        """_project_plans_from_checkpoint as a two-stage pipeline.
+
+        Layer k+1's weight streams from the checkpoint (O_DIRECT -> pinned
+        staging -> copy engine) into one of two device buffers while layer k's
+        projections run on a compute stream. Only device work is queued;
+        returns the event after the last slab write.
+        """
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_io import (
+            ReadStats,
+        )
+
+        reader = self._reader
+        assert reader is not None
+        compute = torch.cuda.Stream(device=device)
+        if after is not None:
+            compute.wait_event(after)
+
+        count = self.num_layers + 1  # every block, then the final layer
+        mine = list(range(count))
+
+        layers: list[tuple[TensorExtent, TensorExtent, int | None]] = []
+        jobs: list = []
+        batched = self._batched_ok is not False
+        try:
+            if self._weight_index is None:
+                self._weight_index = index_safetensors(list(self.weight_files))
+            index = self._weight_index
+            reader.stats = ReadStats()
+
+            def shard(name: str, out_features: int) -> TensorExtent:
+                extent = index[name]
+                if tp_size == 1:
+                    return extent
+                rows = out_features // tp_size
+                return extent.rows(tp_rank * rows, rows)
+
+            for layer in range(self.num_layers):
+                prefix = f"blocks.{layer}.adaln_proj.linear"
+                layers.append(
+                    (
+                        shard(f"{prefix}.weight", self.block_width),
+                        shard(f"{prefix}.bias", self.block_width),
+                        layer,
+                    )
+                )
+            prefix = "final_layer.adaln_proj.linear"
+            layers.append(
+                (
+                    shard(f"{prefix}.weight", self.final_width),
+                    shard(f"{prefix}.bias", self.final_width),
+                    None,
+                )
+            )
+
+            weight_bytes = max(layers[i][0].nbytes for i in mine)
+            bias_bytes = max(layers[i][1].nbytes for i in mine)
+            # Written by the reader's copy stream, so allocated from its pool:
+            # no block another stream still uses is handed out under the copies.
+            with torch.cuda.stream(reader.stream):
+                weights = [
+                    torch.empty(weight_bytes, dtype=torch.uint8, device=device)
+                    for _ in range(2)
+                ]
+                biases = [
+                    torch.empty(bias_bytes, dtype=torch.uint8, device=device)
+                    for _ in range(2)
+                ]
+            for buffer in weights + biases:
+                buffer.record_stream(compute)
+                buffer.record_stream(reader.stream)
+            for _, _, adaln_input in slots:
+                adaln_input.record_stream(compute)
+
+            # The direct modes batch same-width plans where cuBLAS gives the
+            # per-plan bits, checked on the first block layer of every build
+            # (_check_batched). The final projection has another width, so
+            # cuBLAS may pick another kernel there: it always runs per plan.
+            plain = _gemm_jobs(slots, batched=False)
+            jobs = _gemm_jobs(slots, batched=batched)
+            with torch.cuda.stream(compute):
+                plain_inputs = [job[0][2] for job in plain]
+                if any(len(job) > 1 for job in jobs):
+                    inputs = [
+                        torch.cat([entry[2] for entry in job])
+                        if len(job) > 1
+                        else job[0][2]
+                        for job in jobs
+                    ]
+                else:
+                    jobs, inputs = plain, plain_inputs
+
+            consumed: list[torch.cuda.Event | None] = [None, None]
+
+            def load(position: int, buffer: int) -> torch.cuda.Event:
+                weight, bias, _ = layers[position]
+                pending = consumed[buffer]
+                if pending is not None:
+                    pending.synchronize()  # projections are done with this buffer
+                reader.read_into(weight, weights[buffer][: weight.nbytes])
+                reader.read_into(bias, biases[buffer][: bias.nbytes])
+                return reader.record()
+
+            def typed(buffer: torch.Tensor, extent: TensorExtent) -> torch.Tensor:
+                tensor = buffer[: extent.nbytes].view(extent.dtype).view(extent.shape)
+                return tensor.float() if self.precision == "fp32" else tensor
+
+            checked = False
+            ready = load(mine[0], 0)
+            for order, position in enumerate(mine):
+                weight_extent, bias_extent, layer = layers[position]
+                buffer = order % 2
+                compute.wait_event(ready)
+                with torch.cuda.stream(compute):
+                    weight = typed(weights[buffer], weight_extent)
+                    bias = typed(biases[buffer], bias_extent)
+                    if layer is None:
+                        self._project_layer(
+                            layer, plain, plain_inputs, weight, bias, tp_size
+                        )
+                    else:
+                        if not checked and jobs is not plain:
+                            checked = True
+                            if not self._check_batched(
+                                jobs, inputs, weight, bias, tp_size
+                            ):
+                                batched = False
+                                jobs, inputs = plain, plain_inputs
+                        self._project_layer(layer, jobs, inputs, weight, bias, tp_size)
+                    event = torch.cuda.Event()
+                    event.record(compute)
+                    consumed[buffer] = event
+                if order + 1 < len(mine):
+                    ready = load(mine[order + 1], (order + 1) % 2)
+        except Exception:
+            # Queued reads and projections may still write into slots and
+            # staging the caller is about to hand back.
+            _drain(compute)
+            _drain(reader.stream)
+            raise
+        try:
+            done = torch.cuda.Event()
+            done.record(compute)
+        except BaseException:
+            _drain(compute)
+            _drain(reader.stream)
+            raise
+        report = {
+            "read": reader.stats.describe(),
+            "gemms": len(jobs),
+            "batched": batched and any(len(job) > 1 for job in jobs),
+            "layers": count,
+        }
+        return done, report
+
+    @staticmethod
+    def _project(
+        adaln_input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        tp_size: int,
+    ) -> torch.Tensor:
+        out = nn.functional.linear(adaln_input, weight, bias)
+        return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
+
+    def _project_layer(
+        self,
+        layer: int | None,
+        jobs: list[list[tuple[int, int, torch.Tensor]]],
+        inputs: list[torch.Tensor],
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        tp_size: int,
+    ) -> None:
+        for job, adaln_input in zip(jobs, inputs):
+            out = self._project(adaln_input, weight, bias, tp_size)
+            row = 0
+            for slot, length, _ in job:
+                if layer is None:
+                    self.final_params[slot, :length] = out[row : row + length]
+                else:
+                    self.block_params[slot, :length, layer] = out[row : row + length]
+                row += length
+
+    def _check_batched(
+        self,
+        jobs: list[list[tuple[int, int, torch.Tensor]]],
+        inputs: list[torch.Tensor],
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+        tp_size: int,
+    ) -> bool:
+        """Every batched GEMM must reproduce the per-plan GEMM bit for bit.
+
+        Checked on the first layer of every build with that build's real
+        inputs; the remaining layers share the shapes, hence the kernels.
+        """
+        for job, adaln_input in zip(jobs, inputs):
+            if len(job) < 2:
+                continue
+            batched = self._project(adaln_input, weight, bias, tp_size)
+            row = 0
+            for _, length, single_input in job:
+                single = self._project(single_input, weight, bias, tp_size)
+                if not torch.equal(batched[row : row + length], single):
+                    differing = int((batched[row : row + length] != single).sum())
+                    logger.warning(
+                        "MiniMax H3 AdaLN: a %d-row batched GEMM differs from the "
+                        "per-plan GEMM in %d elements; building per plan",
+                        adaln_input.shape[0],
+                        differing,
+                    )
+                    self._batched_ok = False
+                    return False
+                row += length
+        self._batched_ok = True
+        return True
 
     def _allocate_slots(
         self,
@@ -755,6 +1127,11 @@ class MiniMaxH3AdalnCache(nn.Module):
 
     def invalidate(self) -> None:
         """Drop every cached plan; call between requests after a weight swap."""
+        self._weight_index = None  # the next direct build indexes the new weight_files
+        if self._reader is not None:
+            # Open descriptors would keep reading a replaced file's old inode.
+            self._reader.stream.synchronize()
+            self._reader.close()
         self._step_block_params = None
         if self._host_tier is not None:
             self._host_tier.synchronize()
@@ -832,7 +1209,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                     "MiniMax H3 AdaLN cache does not cover the request timestep plan"
                 )
             slots.append(slot)
-        return torch.tensor(slots, dtype=torch.int64, device=self.block_params.device)
+        return torch.tensor(slots, dtype=torch.int64, device=self.plan_lengths.device)
 
     def lookup(self, unique_timesteps: torch.Tensor) -> torch.Tensor:
         num_timesteps = unique_timesteps.shape[0]

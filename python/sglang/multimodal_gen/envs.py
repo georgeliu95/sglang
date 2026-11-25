@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB: float | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB: int = 64
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None = None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
@@ -327,6 +329,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # schedule (the slab never evicts it). Explicit settings still win.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS": _lazy_str(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS"
+    ),
+    # How the online AdaLN table is built (resolved by
+    # minimax_h3_adaln_options()):
+    # checkpoint: the original build, adaln_proj read through the page cache,
+    #   one GEMM per plan, the table per plan.
+    # direct: adaln_proj read with O_DIRECT into two pinned staging buffers of
+    #   STAGING_MIB each and copied H2D on a copy stream, layers double-buffered
+    #   so the next read overlaps the current projections; same-width plans
+    #   projected in one GEMM where cuBLAS gives the per-plan bits (checked on
+    #   every build). No page cache is left behind. The table per plan.
+    # Default checkpoint.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE"
+    ),
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB", 64
     ),
     # Fraction of denoising steps that run both CFG branches before reusing the
     # last conditional-minus-unconditional residual. Keep 1.0 to disable.

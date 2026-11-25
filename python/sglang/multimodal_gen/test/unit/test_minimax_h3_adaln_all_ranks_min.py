@@ -25,13 +25,15 @@ def test_all_ranks_min_over_gloo():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    ctx = mp.get_context("fork")
+    # spawn, not fork: earlier tests in the same session may have initialized
+    # the default process group, which a forked child would inherit.
+    ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     procs = [ctx.Process(target=_worker, args=(r, port, queue)) for r in range(2)]
     for p in procs:
         p.start()
     for p in procs:
-        p.join(60)
+        p.join(300)
         assert p.exitcode == 0
     assert sorted(queue.get() for _ in range(2)) == [(0, 10), (1, 10)]
 

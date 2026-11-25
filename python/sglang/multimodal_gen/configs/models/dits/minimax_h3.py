@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from dataclasses import dataclass, field
+from enum import Enum
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig, DiTConfig
 from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
@@ -9,6 +10,46 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
 
 MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT = 64
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
+
+
+class MiniMaxH3AdalnOnline(str, Enum):
+    """SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE: how the online AdaLN table is built."""
+
+    CHECKPOINT = "checkpoint"
+    DIRECT = "direct"
+
+
+@dataclass(frozen=True)
+class MiniMaxH3AdalnOptions:
+    online: MiniMaxH3AdalnOnline
+
+    @property
+    def direct(self) -> bool:
+        """O_DIRECT reads, layer pipeline and batched GEMM."""
+        return self.online is not MiniMaxH3AdalnOnline.CHECKPOINT
+
+
+def _adaln_choice(name: str, kind: type[Enum], default: Enum) -> Enum:
+    from sglang.multimodal_gen import envs
+
+    raw = getattr(envs, name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return kind(raw.strip().lower())
+    except ValueError:
+        choices = ", ".join(member.value for member in kind)
+        raise ValueError(f"{name}={raw!r}: expected one of {choices}") from None
+
+
+def minimax_h3_adaln_options() -> MiniMaxH3AdalnOptions:
+    """The online AdaLN build option, from SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE (default checkpoint)."""
+    online = _adaln_choice(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
+        MiniMaxH3AdalnOnline,
+        MiniMaxH3AdalnOnline.CHECKPOINT,
+    )
+    return MiniMaxH3AdalnOptions(online)
 
 
 def minimax_h3_adaln_schedule_steps(spec: str | None) -> list[int]:
