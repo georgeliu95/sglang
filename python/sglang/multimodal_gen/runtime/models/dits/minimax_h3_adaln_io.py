@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct I/O for the MiniMax H3 AdaLN cache: checkpoint tensors to device memory.
+"""Direct I/O for the MiniMax H3 AdaLN cache: checkpoint and sidecar tensors to device memory.
 
 DGX Spark (GB10) has no native GPUDirect Storage, so file bytes reach device
 memory through host memory either way. This module reads them with O_DIRECT,
@@ -42,6 +42,7 @@ _DTYPES: dict[str, torch.dtype] = {
     "F32": torch.float32,
     "F64": torch.float64,
 }
+_DTYPE_NAMES = {dtype: name for name, dtype in _DTYPES.items()}
 
 
 @dataclass(frozen=True)
@@ -134,6 +135,63 @@ def read_small_tensor(extent: TensorExtent) -> torch.Tensor:
         .reshape(extent.shape)
         .clone()
     )
+
+
+def _flat_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.reshape(-1).view(torch.uint8)
+
+
+def write_aligned_safetensors(
+    path: str,
+    tensors: list[tuple[str, torch.Tensor]],
+    metadata: dict[str, str],
+) -> dict[str, str]:
+    """Write a safetensors file whose data section starts 4 KiB aligned.
+
+    Tensors are laid out back to back in the given order (safetensors allows
+    no gaps between them), so the first, largest one can be read with O_DIRECT
+    straight from its offset. The metadata gains ``sha256.<name>`` for every
+    tensor so a reader can check the bytes it streamed. The file must not
+    exist yet: it is written next to the target and hard-linked into place.
+    Returns the digests.
+    """
+    if os.path.exists(path):
+        raise FileExistsError(f"refusing to overwrite {path}")
+    cpu = [(name, tensor.detach().contiguous().cpu()) for name, tensor in tensors]
+    digests: dict[str, str] = {}
+    header: dict[str, dict] = {}
+    offset = 0
+    for name, tensor in cpu:
+        raw = _flat_bytes(tensor).numpy()
+        digests[name] = hashlib.sha256(memoryview(raw)).hexdigest()
+        header[name] = {
+            "dtype": _DTYPE_NAMES[tensor.dtype],
+            "shape": list(tensor.shape),
+            "data_offsets": [offset, offset + raw.nbytes],
+        }
+        offset += raw.nbytes
+    meta = dict(metadata)
+    meta.update({f"sha256.{name}": digest for name, digest in digests.items()})
+    header = {"__metadata__": meta, **header}
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    # Pad with spaces (valid trailing JSON whitespace) so the data starts aligned.
+    pad = (-(8 + len(encoded))) % DIRECT_ALIGN
+    encoded += b" " * pad
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    tmp = f"{path}.partial.{os.getpid()}"
+    with open(tmp, "xb") as handle:
+        handle.write(struct.pack("<Q", len(encoded)))
+        handle.write(encoded)
+        for _, tensor in cpu:
+            handle.write(memoryview(_flat_bytes(tensor).numpy()))
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        os.link(tmp, path)  # fails instead of replacing an existing file
+    finally:
+        os.unlink(tmp)
+    return digests
 
 
 @dataclass

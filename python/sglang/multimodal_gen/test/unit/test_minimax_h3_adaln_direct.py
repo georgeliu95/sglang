@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct-I/O AdaLN build and prefetch (minimax_h3_adaln_io)."""
+"""Direct-I/O AdaLN build, prefetch and sidecar export/load (minimax_h3_adaln_io)."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import safe_open, save_file
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
@@ -27,8 +27,10 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     _plan_key,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_io import (
+    DIRECT_ALIGN,
     StagedDirectReader,
     read_safetensors_header,
+    write_aligned_safetensors,
 )
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
     ensure_distributed_env_defaults,
@@ -105,6 +107,29 @@ def _same(a, b) -> bool:
     return all(torch.equal(x, y) for x, y in zip(a[0], b[0])) and all(
         torch.equal(x, y) for x, y in zip(a[1], b[1])
     )
+
+
+def test_aligned_safetensors_round_trip(tmp_path):
+    path = tmp_path / "t.safetensors"
+    tensors = [
+        ("big", torch.arange(3000, dtype=torch.float32).reshape(30, 100).bfloat16()),
+        ("times", torch.tensor([[0.5, 0.25]])),
+        ("lengths", torch.tensor([2], dtype=torch.int64)),
+    ]
+    digests = write_aligned_safetensors(str(path), tensors, {"format_version": "2"})
+    with open(path, "rb") as handle:
+        (header_len,) = struct.unpack("<Q", handle.read(8))
+    assert (8 + header_len) % DIRECT_ALIGN == 0
+    extents, metadata = read_safetensors_header(str(path))
+    assert extents["big"].offset % DIRECT_ALIGN == 0
+    with safe_open(str(path), framework="pt") as handle:
+        for name, tensor in tensors:
+            assert torch.equal(handle.get_tensor(name), tensor)
+            raw = tensor.reshape(-1).view(torch.uint8).numpy()
+            assert metadata[f"sha256.{name}"] == hashlib.sha256(raw).hexdigest()
+            assert digests[name] == metadata[f"sha256.{name}"]
+    with pytest.raises(FileExistsError):
+        write_aligned_safetensors(str(path), tensors, {})
 
 
 def test_gemm_jobs_never_batch_sixteen_pairs():
@@ -184,6 +209,49 @@ def test_prefetch_matches_serial_build(tmp_path, monkeypatch):
 
 
 @cuda
+def test_export_then_direct_sidecar_load(tmp_path, monkeypatch):
+    plans = _schedule()
+    sidecar = tmp_path / "adaln-sidecar.safetensors"
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
+    online = _online(tmp_path, variant="fl2va")
+    # An export run's request ends right after writing, through the request's error path.
+    with pytest.raises(
+        adaln_cache.MiniMaxH3AdalnExportFinished, match="sidecar written to"
+    ):
+        online.build(plans, embed=_embed)
+    assert sidecar.exists()
+    extents, metadata = read_safetensors_header(str(sidecar))
+    assert metadata["model_variant"] == "fl2va"
+    assert extents["block_params"].offset % DIRECT_ALIGN == 0
+
+    loaded = MiniMaxH3AdalnCache(_ARCH, path=str(sidecar), model_variant="fl2va")
+    loaded.load(torch.device("cuda"))
+    assert loaded.block_params.is_cuda
+    assert _same(_slabs(loaded, plans), _slabs(online, plans))
+
+    # A flipped byte inside block_params must be caught, not loaded.
+    corrupt = tmp_path / "corrupt.safetensors"
+    raw = bytearray(sidecar.read_bytes())
+    raw[extents["block_params"].offset + 10] ^= 0xFF
+    corrupt.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="sha256"):
+        MiniMaxH3AdalnCache(_ARCH, path=str(corrupt), model_variant="fl2va").load(
+            torch.device("cuda")
+        )
+
+    # Where O_DIRECT is refused, the sidecar is read through safetensors, checked the same way.
+    def refused(*args, **kwargs):
+        raise OSError("O_DIRECT not supported here")
+
+    monkeypatch.setattr(MiniMaxH3AdalnCache, "_read_sidecar_direct", refused)
+    with pytest.raises(ValueError, match="sha256"):
+        MiniMaxH3AdalnCache(_ARCH, path=str(corrupt), model_variant="fl2va").load(
+            torch.device("cuda")
+        )
+
+
+@cuda
 def test_weight_swap_rebuilds_from_the_new_checkpoint(tmp_path, monkeypatch):
     plans = _schedule()
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
@@ -220,6 +288,127 @@ def test_h3_shape_batched_gemm_is_bit_identical_to_per_plan():
         assert torch.equal(batched[row : row + 2], single), f"plan at row {row} differs"
 
 
+def _warnings(monkeypatch) -> list[str]:
+    seen: list[str] = []
+    monkeypatch.setattr(
+        adaln_cache.logger, "warning", lambda msg, *args: seen.append(msg % args)
+    )
+    return seen
+
+
+def test_preflight_takes_the_same_decisions_from_every_rank_s_facts():
+    def decide(everyone, configured=True):
+        return adaln_cache._adaln_preflight(everyone, sidecar_configured=configured)
+
+    # The sidecar: on every rank or on none, with each failing rank named.
+    good = {"sidecar": ""}
+    bad = {"sidecar": "MiniMax H3 AdaLN cache fails its sha256"}
+    assert decide([good, good]).use_sidecar
+    plan = decide([good, bad, good])
+    assert not plan.use_sidecar and plan.sidecar_problems == [
+        "rank 1: MiniMax H3 AdaLN cache fails its sha256"
+    ]
+    assert "not used" in plan.describe("/s.safetensors")
+    plan = decide([{"sidecar": None}] * 2, configured=False)
+    assert not plan.use_sidecar and plan.describe(None) == "online build per rank"
+    with pytest.raises(ValueError, match="different settings .AdaLN host tier bytes"):
+        decide(
+            [
+                {"sidecar": None, "settings": {"AdaLN host tier bytes": b}}
+                for b in (0, 8)
+            ],
+            configured=False,
+        )
+
+
+# -- the online build as the sidecar's fallback (startup only) -------------------------------------
+
+
+def _export_sidecar(tmp_path, monkeypatch, plans) -> Path:
+    sidecar = tmp_path / "adaln-plans.safetensors"
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
+    exporter = _online(tmp_path, variant="fl2va")
+    with pytest.raises(adaln_cache.MiniMaxH3AdalnExportFinished):
+        exporter.build(plans, embed=_embed)
+    monkeypatch.delenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT")
+    return sidecar
+
+
+def _sidecar_first(tmp_path, sidecar, *, variant: str = "fl2va"):
+    """A cache built the way the loader does with a sidecar path: the checkpoint as its fallback."""
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        path=str(sidecar),
+        weight_files=[str(tmp_path / "model.safetensors")],
+        model_variant=variant,
+        max_plans=16,
+        max_plan_width=2,
+    )
+    cache.load(torch.device("cuda"))
+    return cache
+
+
+def _corrupt(sidecar: Path, tensor: str, at: int = 10) -> Path:
+    extents, _ = read_safetensors_header(str(sidecar))
+    raw = bytearray(sidecar.read_bytes())
+    raw[extents[tensor].offset + at] ^= 0xFF
+    out = sidecar.with_name("corrupt-" + sidecar.name)
+    out.write_bytes(bytes(raw))
+    return out
+
+
+@cuda
+def test_usable_sidecar_drops_its_online_fallback(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    cache = _sidecar_first(tmp_path, sidecar)
+    assert (
+        cache.path == str(sidecar) and cache.weight_files is None
+    )  # sidecar-only from here on
+    assert _same(_slabs(cache, plans), _slabs(reference, plans))
+    assert not cache.start_build(
+        plans, embed=_embed
+    )  # no online prefetch behind a sidecar
+    with pytest.raises(ValueError, match="SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT"):
+        cache.resolve_slots(_schedule(16)[12:])  # a plan it was not exported with
+
+
+@cuda
+@pytest.mark.parametrize("problem", ["missing", "variant", "sha256"])
+def test_unusable_sidecar_falls_back_to_the_online_build(
+    tmp_path, monkeypatch, problem
+):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    variant = "fl2va"
+    if problem == "missing":
+        sidecar = tmp_path / "absent.safetensors"
+    elif problem == "variant":
+        variant = "ref2va"
+    else:
+        sidecar = _corrupt(sidecar, "block_params")
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(tmp_path, sidecar, variant=variant)
+    assert len(warned) == 1 and "building the AdaLN table online" in warned[0]
+    assert "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT" in warned[0]
+    assert cache.path is None and cache.weight_files is not None
+    cache.build(plans, embed=_embed)
+    assert _same(_slabs(cache, plans), _slabs(reference, plans))
+    # Without a checkpoint to build from, the same sidecar is an error that says how to export one.
+    with pytest.raises(
+        ValueError, match="cannot be used .*SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT"
+    ):
+        MiniMaxH3AdalnCache(_ARCH, path=str(sidecar), model_variant=variant).load(
+            torch.device("cuda")
+        )
+
+
 def test_online_option_resolves(monkeypatch):
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         MiniMaxH3AdalnOnline as Online,
@@ -249,14 +438,20 @@ def test_online_option_resolves(monkeypatch):
         minimax_h3_adaln_gpu_plans()
 
 
-def test_direct_build_is_limited_to_tensor_parallelism_one(tmp_path, monkeypatch):
+def test_direct_build_tp_limit_applies_only_to_the_online_build(tmp_path, monkeypatch):
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
-    monkeypatch.setattr(adaln_cache, "get_tp_world_size", lambda: 2)
-    online = MiniMaxH3AdalnCache(
-        _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
-    )
+    monkeypatch.setattr(adaln_cache, "_parallel_sizes", lambda: (2, 1, 2))
+    weights = [str(tmp_path / "w.safetensors")]
+    online = MiniMaxH3AdalnCache(_ARCH, weight_files=weights, max_plans=4)
     with pytest.raises(ValueError, match=r"tensor parallelism 1 only \(tp is 2\)"):
         online.load(torch.device("cpu"))
+    # A sidecar that loads needs no online build, whatever ONLINE says.
+    monkeypatch.setattr(MiniMaxH3AdalnCache, "_probe_sidecar", lambda self, d: "")
+    served = MiniMaxH3AdalnCache(
+        _ARCH, path=str(tmp_path / "s.safetensors"), weight_files=weights, max_plans=4
+    )
+    served.load(torch.device("cpu"))
+    assert served.weight_files is None
 
 
 def test_malformed_sidecar_header_is_a_value_error(tmp_path):
@@ -273,6 +468,37 @@ def test_malformed_sidecar_header_is_a_value_error(tmp_path):
     path.write_bytes(struct.pack("<Q", 2**64 - 1))
     with pytest.raises(ValueError, match="header length .* exceeds the file"):
         read_safetensors_header(str(path))
+    assert adaln_cache._sidecar_digest(str(path)) == ""  # the probe reports it
+
+
+def test_export_run_ranks_agree_on_the_build(tmp_path, monkeypatch):
+    """One rank's failed build ends the export on every rank instead of leaving rank 0 in the export's gather."""
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(tmp_path / "x"))
+    cache = MiniMaxH3AdalnCache(
+        _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
+    )
+    gathered = []
+
+    def gather(facts):
+        gathered.append(facts)
+        return [facts, {"problem": "OSError: read failed on the peer"}]
+
+    monkeypatch.setattr(adaln_cache, "_gather_world", gather)
+    monkeypatch.setattr(cache, "_build_plans", lambda *a, **k: {})
+    with pytest.raises(RuntimeError, match="build failed on rank 1: OSError"):
+        cache.build([torch.tensor([0.5])], embed=_embed)
+    assert gathered == [{"problem": ""}] and not (tmp_path / "x").exists()
+
+    def broken(*args, **kwargs):
+        raise OSError("short read")
+
+    monkeypatch.setattr(cache, "_build_plans", broken)
+    with pytest.raises(RuntimeError, match="build failed on rank 0: OSError: short"):
+        cache.build([torch.tensor([0.5])], embed=_embed)
+    # A warmup request is not the export's: its failure is local.
+    with pytest.raises(OSError):
+        cache.build([torch.tensor([0.5])], embed=_embed, exportable=False)
+    assert len(gathered) == 2
 
 
 @cuda
@@ -290,6 +516,31 @@ def test_prefetch_thread_that_cannot_start_returns_its_slots(tmp_path, monkeypat
     assert cache._pending is None and len(cache._free_slots) == cache.max_plans
 
 
+def test_sidecar_without_a_checkpoint_to_check_against_warns():
+    cache = MiniMaxH3AdalnCache(_ARCH, path="/sidecar.safetensors")
+    warned = []
+    cache_logger = adaln_cache.logger
+    original = cache_logger.warning
+    cache_logger.warning = lambda msg, *args: warned.append(msg % args)
+    try:
+        cache._check_sidecar_source({"source_sha256": "0" * 32})
+    finally:
+        cache_logger.warning = original
+    assert "no native-layout checkpoint to check it against" in warned[0]
+
+
+@cuda
+def test_sidecar_replaced_while_loading_is_not_used(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
+    digests = iter(["before", "after"])
+    monkeypatch.setattr(adaln_cache, "_sidecar_digest", lambda path: next(digests))
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(tmp_path, sidecar)
+    assert cache.path is None and "changed while it was loading" in warned[0]
+
+
 @cuda
 def test_prefetch_that_fails_after_reserving_returns_its_slots(tmp_path, monkeypatch):
     plans = _schedule()
@@ -304,3 +555,130 @@ def test_prefetch_that_fails_after_reserving_returns_its_slots(tmp_path, monkeyp
         with pytest.raises(RuntimeError, match="out of memory"):
             cache.start_build(plans, embed=_embed)
     assert cache._pending is None and len(cache._free_slots) == cache.max_plans
+
+
+def test_startup_refuses_ranks_configured_differently(monkeypatch):
+    """A node without the sidecar path (or with EXPORT alone) is refused on every rank at DiT load."""
+    config = {"--minimax-h3-adaln-cache-path": True, "--minimax-h3-adaln-online": False}
+    other = dict(config, **{"--minimax-h3-adaln-cache-path": False})
+    monkeypatch.setattr(
+        adaln_cache, "_gather_world", lambda facts: [facts, {"config": other}]
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"configured differently \(--minimax-h3-adaln-cache-path: rank 0 True, rank 1 False\)",
+    ):
+        adaln_cache.agree_adaln_configuration(config)
+    monkeypatch.setattr(adaln_cache, "_gather_world", lambda facts: [facts, facts])
+    adaln_cache.agree_adaln_configuration(config)  # the same everywhere: fine
+    # A variable set on one node only is a difference for every rank alike.
+    extra = dict(config, SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE="auto")
+    monkeypatch.setattr(
+        adaln_cache, "_gather_world", lambda facts: [facts, {"config": extra}]
+    )
+    with pytest.raises(ValueError, match="ADALN_SHARE: rank 0 None, rank 1 'auto'"):
+        adaln_cache.agree_adaln_configuration(config)
+    with pytest.raises(ValueError, match="rank 1: SGLANG_DIFFUSION_MINIMAX_H3_ADALN"):
+        adaln_cache._check_startup_agreement(
+            [
+                {"errors": []},
+                {"errors": ["SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE='x'"]},
+            ]
+        )
+
+
+def test_unreadable_setting_is_refused_after_the_gather(tmp_path, monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "o_direct")
+    gathered = []
+    real = adaln_cache._gather_world
+    monkeypatch.setattr(
+        adaln_cache,
+        "_gather_world",
+        lambda facts: gathered.append(facts) or real(facts),
+    )
+    cache = MiniMaxH3AdalnCache(
+        _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
+    )
+    with pytest.raises(ValueError, match="could not be read .*expected one of"):
+        cache.load(torch.device("cpu"))
+    assert len(gathered) == 1  # the other ranks were told, not left waiting
+
+
+def test_export_with_data_parallelism_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(tmp_path / "x"))
+    monkeypatch.setattr(adaln_cache, "_parallel_sizes", lambda: (8, 2, 1))
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(tmp_path / "w.safetensors")],
+        max_plans=4,
+        max_plan_width=2,
+    )
+    with pytest.raises(ValueError, match="needs one data-parallel replica, not 2"):
+        cache.load(torch.device("cpu"))
+
+
+def test_preflight_rejects_different_sidecars_on_different_ranks():
+    everyone = [{"sidecar": "", "digest": "aaaa"}, {"sidecar": "", "digest": "bbbb"}]
+    plan = adaln_cache._adaln_preflight(everyone, sidecar_configured=True)
+    assert not plan.use_sidecar
+    assert "different sidecars (rank 0: aaaa, rank 1: bbbb)" in plan.sidecar_problems[0]
+
+
+@cuda
+def test_sidecar_from_other_weights_falls_back(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
+    assert read_safetensors_header(str(sidecar))[1]["source_sha256"]
+    # The same variant and shapes, other weights: the sidecar's own checksums pass.
+    other = tmp_path / "other"
+    other.mkdir()
+    _write_weights(other / "model.safetensors", seed=1)
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(other, sidecar)
+    assert cache.path is None and len(warned) == 1
+    assert "exported from other weights" in warned[0]
+
+
+@cuda
+def test_sidecar_from_changed_projection_weights_falls_back(tmp_path, monkeypatch):
+    """A merged LoRA changes adaln_proj weights and leaves biases and the time embedder alone."""
+    from safetensors.torch import load_file
+
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
+    tensors = load_file(str(tmp_path / "model.safetensors"))
+    name = "blocks.1.adaln_proj.linear.weight"
+    tensors[name] = tensors[name] + 0.01 * torch.randn_like(tensors[name])
+    merged = tmp_path / "merged"
+    merged.mkdir()
+    save_file(tensors, merged / "model.safetensors")
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(merged, sidecar)
+    assert cache.path is None and "exported from other weights" in warned[0]
+    # Without an online fallback (FSDP) the checkpoint still vouches for the sidecar.
+    served = MiniMaxH3AdalnCache(
+        _ARCH,
+        path=str(sidecar),
+        source_files=[str(merged / "model.safetensors")],
+        model_variant="fl2va",
+    )
+    with pytest.raises(ValueError, match="exported from other weights"):
+        served.load(torch.device("cuda"))
+
+
+@cuda
+def test_warmup_does_not_take_the_export(tmp_path, monkeypatch):
+    plans = _schedule()
+    sidecar = tmp_path / "adaln-sidecar.safetensors"
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
+    cache = _online(tmp_path, variant="fl2va")
+    cache.build(plans[:4], embed=_embed, exportable=False)  # a shorter warmup request
+    assert not sidecar.exists()
+    with pytest.raises(
+        adaln_cache.MiniMaxH3AdalnExportFinished, match="sidecar written"
+    ):
+        cache.build(plans, embed=_embed)
+    assert int(read_safetensors_header(str(sidecar))[1]["num_plans"]) == len(plans)

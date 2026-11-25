@@ -736,6 +736,9 @@ class ServerArgs(DisaggServerArgsMixin):
         self.pipeline_config.validate_server_args(self)
 
     def _validate_minimax_h3_adaln(self) -> None:
+        cache_path = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH
+        if cache_path and not self.is_arg_explicitly_set("minimax_h3_adaln_cache_path"):
+            self.minimax_h3_adaln_cache_path = cache_path
         override = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB
         if override is not None and not self.is_arg_explicitly_set(
             "minimax_h3_adaln_host_cache_gb"
@@ -748,12 +751,12 @@ class ServerArgs(DisaggServerArgsMixin):
         # Warn, not raise: config-file and from_kwargs construction mark every
         # provided key as explicit, so a shared base config pinning the
         # default (or 0) must not fail non-online launches.
-        if self.minimax_h3_adaln_online:
-            return
+        if self.minimax_h3_adaln_online or self.minimax_h3_adaln_cache_path:
+            return  # a sidecar has the online build as its fallback
         if self.is_arg_explicitly_set("minimax_h3_adaln_host_cache_gb"):
             logger.warning(
                 "--minimax-h3-adaln-host-cache-gb only takes effect with "
-                "--minimax-h3-adaln-online; ignoring it"
+                "--minimax-h3-adaln-online or a sidecar's online fallback; ignoring it"
             )
 
     def _size_minimax_h3_adaln_host_tier(self) -> None:
@@ -2328,9 +2331,13 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.minimax_h3_adaln_cache_path,
             help=(
-                "Path to a precomputed MiniMax H3 AdaLN cache. This only "
-                "supports the matching unquantized H3 checkpoint and rejects "
-                "requests whose timestep embeddings are not present in the cache."
+                "Path to a precomputed MiniMax H3 AdaLN cache (sidecar), exported "
+                "with SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT from the matching "
+                "unquantized H3 checkpoint. It rejects requests whose timestep "
+                "plans it does not hold. The online build is its fallback: if the "
+                "sidecar is missing, does not match or fails its checksums at "
+                "startup, the server warns and builds the table online instead "
+                "(native-layout checkpoints)."
             ),
         )
         parser.add_argument(

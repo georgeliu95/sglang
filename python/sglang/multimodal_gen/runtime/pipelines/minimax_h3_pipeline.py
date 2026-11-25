@@ -184,7 +184,11 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
         )
         self.add_stage(InputValidationStage())
         if release_metadata is not None:
-            self.add_stage(MiniMaxH3PartitionAdmissionStage(release_metadata))
+            self.add_stage(
+                MiniMaxH3PartitionAdmissionStage(
+                    release_metadata, transformer=self.get_module("transformer")
+                )
+            )
         if minimax_h3_adaln_options().direct:
             from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.adaln_prefetch import (
                 MiniMaxH3AdalnPrefetchStage,

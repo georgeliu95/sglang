@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import threading
@@ -27,8 +28,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     tensor_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_dp_world_size,
     get_tp_rank,
     get_world_group,
+    model_parallel_is_initialized,
     world_group_is_initialized,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
@@ -40,6 +43,9 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_io import (
     StagedDirectReader,
     TensorExtent,
     index_safetensors,
+    read_safetensors_header,
+    read_small_tensor,
+    write_aligned_safetensors,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -407,6 +413,215 @@ def _all_ranks_min(value: int) -> int:
     return int(probe.item())
 
 
+def _world_rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _parallel_sizes() -> tuple[int, int, int]:
+    """(world size, data-parallel replicas, tensor-parallel size) of this process."""
+    if not torch.distributed.is_initialized():
+        return 1, 1, 1
+    world = torch.distributed.get_world_size()
+    dp = get_dp_world_size() if model_parallel_is_initialized() else 1
+    return world, dp, get_tp_world_size()
+
+
+def _gather_world(facts: dict) -> list[dict]:
+    """Every rank's facts, the same list on every rank, over the world group's Gloo group."""
+    if (
+        not torch.distributed.is_initialized()
+        or not world_group_is_initialized()
+        or torch.distributed.get_world_size() == 1
+    ):
+        return [facts]
+    everyone: list = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(
+        everyone, facts, group=get_world_group().cpu_group
+    )
+    return everyone
+
+
+# Rows of each adaln_proj weight in the source digest, as fractions of its rows.
+_SOURCE_WEIGHT_ROWS = (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def _adaln_source_digest(weight_files: list[str]) -> str | None:
+    """What a sidecar's values derive from: a digest of the AdaLN inputs in a checkpoint.
+
+    Every AdaLN bias and time-embedder tensor whole (about a dozen MiB), and a
+    few rows of every adaln_proj weight (a merged LoRA or a fine-tune changes
+    every row; hashing all 17 GiB would read the whole projection). None
+    when the checkpoint has no native adaln_proj tensors to digest.
+    """
+    index = index_safetensors(list(weight_files))
+    whole = sorted(
+        name
+        for name in index
+        if name.endswith("adaln_proj.linear.bias") or name.startswith("time_embedder.")
+    )
+    sampled = sorted(
+        name for name in index if name.endswith("adaln_proj.linear.weight")
+    )
+    if not sampled:
+        return None
+    digest = hashlib.sha256()
+
+    def add(label: str, tensor: torch.Tensor) -> None:
+        digest.update(label.encode())
+        digest.update(tensor.contiguous().reshape(-1).view(torch.uint8).numpy())
+
+    for name in whole:
+        add(name, read_small_tensor(index[name]))
+    for name in sampled:
+        extent = index[name]
+        last = extent.shape[0] - 1
+        for row in sorted({round(last * f) for f in _SOURCE_WEIGHT_ROWS}):
+            add(f"{name}[{row}]", read_small_tensor(extent.rows(row, 1)))
+    return digest.hexdigest()[:32]
+
+
+def _sidecar_digest(path: str) -> str:
+    """A short digest of a sidecar's header, which records its tensors' sha256: equal files, equal digests."""
+    try:
+        with open(path, "rb") as handle:
+            (length,) = struct.unpack("<Q", handle.read(8))
+            if length > os.fstat(handle.fileno()).st_size - 8:
+                return ""
+            return hashlib.sha256(handle.read(length)).hexdigest()[:16]
+    except (OSError, OverflowError, MemoryError, struct.error):
+        return ""
+
+
+def _world_problems(problem: BaseException | None) -> list[str]:
+    """Every rank's problem ("rank r: ..."), the same list on every rank."""
+    mine = "" if problem is None else f"{type(problem).__name__}: {problem}"
+    everyone = _gather_world({"problem": mine})
+    return [f"rank {r}: {f['problem']}" for r, f in enumerate(everyone) if f["problem"]]
+
+
+def _agree_world(problem: BaseException | None, what: str) -> None:
+    """Raise on every rank if any rank failed `what`, before the next collective."""
+    failed = _world_problems(problem)
+    if failed:
+        raise RuntimeError(
+            f"MiniMax H3 AdaLN: {what} failed on {'; '.join(failed)}"
+        ) from problem
+
+
+def agree_adaln_configuration(config: dict) -> None:
+    """Refuse, on every rank alike, MiniMax H3 ranks whose AdaLN configuration differs.
+
+    Every rank loading the DiT calls this before its weights load, with AdaLN
+    configured or not: a rank that skips adaln_proj or refuses its own
+    settings would otherwise leave the others waiting in a collective.
+    """
+    everyone = _gather_world({"config": config})
+    names = sorted(set().union(*(facts["config"] for facts in everyone)))
+    differing = {
+        name: [facts["config"].get(name) for facts in everyone] for name in names
+    }
+    differing = {name: v for name, v in differing.items() if len(set(v)) > 1}
+    if differing:
+        raise ValueError(
+            "MiniMax H3 AdaLN: the ranks are configured differently ("
+            + "; ".join(
+                f"{name}: " + ", ".join(f"rank {r} {v!r}" for r, v in enumerate(values))
+                for name, values in differing.items()
+            )
+            + "); configure every node the same way"
+        )
+
+
+def _check_startup_agreement(everyone: list[dict]) -> None:
+    """Refuse, on every rank alike, a startup in which a rank could not read its settings."""
+    failed = [
+        f"rank {r}: {error}"
+        for r, facts in enumerate(everyone)
+        for error in facts.get("errors", ())
+    ]
+    if failed:
+        raise ValueError(
+            f"MiniMax H3 AdaLN settings could not be read ({'; '.join(failed)})"
+        )
+
+
+@dataclass
+class _AdalnStartup:
+    """What every rank does at load, decided from every rank's facts."""
+
+    use_sidecar: bool
+    sidecar_problems: list[str]
+
+    def describe(self, path: str | None) -> str:
+        parts = []
+        if path is not None:
+            parts.append(
+                f"sidecar {path} on every rank"
+                if self.use_sidecar
+                else f"sidecar {path} not used ({'; '.join(self.sidecar_problems)})"
+            )
+        if not self.use_sidecar:
+            parts.append("online build per rank")
+        return "; ".join(parts)
+
+
+def _adaln_preflight(
+    everyone: list[dict], *, sidecar_configured: bool
+) -> _AdalnStartup:
+    """The load decisions from every rank's facts; a pure function, so every rank reaches the same ones.
+
+    facts["sidecar"]: None (none configured), "" (loaded) or why it cannot be
+    used; facts["settings"]: the AdaLN settings the ranks' collectives depend
+    on, which must be the same on every rank.
+    """
+    _check_startup_agreement(everyone)
+    differing = {
+        name: [facts.get("settings", {}).get(name) for facts in everyone]
+        for name in everyone[0].get("settings", {})
+    }
+    differing = {name: v for name, v in differing.items() if len(set(v)) > 1}
+    if differing:
+        raise ValueError(
+            "MiniMax H3 AdaLN: the ranks run with different settings ("
+            + "; ".join(
+                f"{name}: " + ", ".join(f"rank {r} {v!r}" for r, v in enumerate(values))
+                for name, values in differing.items()
+            )
+            + "); set the same values on every node"
+        )
+    problems = [
+        f"rank {rank}: {facts['sidecar'] or 'no sidecar path'}"
+        for rank, facts in enumerate(everyone)
+        if facts["sidecar"] != ""
+    ]
+    digests = {facts.get("digest") for facts in everyone if facts["sidecar"] == ""}
+    if not problems and len(digests) > 1:
+        problems = [
+            "the ranks loaded different sidecars ("
+            + ", ".join(
+                f"rank {rank}: {facts.get('digest')}"
+                for rank, facts in enumerate(everyone)
+            )
+            + ")"
+        ]
+    use_sidecar = sidecar_configured and not problems
+    return _AdalnStartup(use_sidecar, problems if sidecar_configured else [])
+
+
+class MiniMaxH3AdalnExportFinished(RuntimeError):
+    """Ends an export run's request after the AdaLN build, on every rank.
+
+    Raised rather than exiting the process: the request then fails with this
+    message through the scheduler's ordinary error path, so the client (a
+    harness, a CLI) gets an answer and shuts the ranks down as after any failed
+    request. Exiting the scheduler process left rank 0's client waiting.
+    """
+
+
+class _SidecarIntegrityError(ValueError):
+    """A sidecar tensor does not match its recorded sha256: never fall back to it."""
+
+
 def _numerics_state() -> tuple:
     """Process-global switches that can change a GEMM's bits.
 
@@ -427,6 +642,22 @@ def _numerics_state() -> tuple:
 # kernels by M; against the runtime's M == 2, M == 4/8/16/64/96 were found
 # bit-identical and M == 32 not (see build()), so 16-plan batches are skipped.
 _BATCHED_PLAN_COUNTS = (48, 32, 8, 4, 2, 1)
+
+# How to make a sidecar this server can load; appended to every "sidecar unusable"
+# and "plan not covered" message.
+ADALN_EXPORT_HINT = (
+    "to export a sidecar for this checkpoint, model variant, numerics and schedule, run "
+    "the server once with --minimax-h3-adaln-online, no sidecar path and "
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT=<new file> (its first request writes the "
+    "file and ends with MiniMaxH3AdalnExportFinished before denoising), then set "
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH or --minimax-h3-adaln-cache-path to it"
+)
+_UNCOVERED = (
+    "MiniMax H3 AdaLN cache does not cover the request timestep plan; "
+    "a prebuilt sidecar only holds the schedules it was exported with ("
+    + ADALN_EXPORT_HINT
+    + ")"
+)
 
 
 def _drain(stream: torch.cuda.Stream) -> None:
@@ -491,16 +722,18 @@ class MiniMaxH3AdalnCache(nn.Module):
         path: str | None = None,
         model_variant: str | None = None,
         weight_files: list[str] | None = None,
+        source_files: list[str] | None = None,
         max_plans: int = 64,
         max_plan_width: int = MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
         host_cache_bytes: int = 0,
         precision: str = "match",
     ) -> None:
         super().__init__()
-        if (path is None) == (weight_files is None):
+        if path is None and weight_files is None:
             raise ValueError(
-                "MiniMax H3 AdaLN cache takes exactly one of path (prebuilt "
-                "sidecar) or weight_files (rebuild from the checkpoint)"
+                "MiniMax H3 AdaLN cache needs a prebuilt sidecar (path), the "
+                "checkpoint to build from (weight_files), or both (the sidecar, "
+                "with the online build as its fallback)"
             )
         if max_plans < 1:
             raise ValueError("MiniMax H3 AdaLN cache max_plans must be positive")
@@ -517,6 +750,9 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.path = path
         self.model_variant = model_variant
         self.weight_files = weight_files
+        # The checkpoint a sidecar is checked against: the online build's own
+        # weight_files, or (without an online fallback, as under FSDP) these.
+        self.source_files = source_files
         self.max_plans = max_plans
         self.max_plan_width = max_plan_width
         self.num_layers = arch.num_layers
@@ -542,6 +778,8 @@ class MiniMaxH3AdalnCache(nn.Module):
         # None until the first batched build checked itself against per-plan GEMMs.
         self._batched_ok: bool | None = None
         self._pending: _PendingBuild | None = None
+        self._exported = False
+        self._source_digest: str | None = None
 
     def _direct_build(self, device: torch.device) -> bool:
         """Whether the online build reads with O_DIRECT (ONLINE=direct)."""
@@ -554,56 +792,181 @@ class MiniMaxH3AdalnCache(nn.Module):
         return max(1, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB) << 20
 
     def load(self, device: torch.device) -> None:
-        if self.path is None:
+        """Load the sidecar or set up the online build, decided alike on every rank.
+
+        A startup preflight: each rank tries its own copy of the sidecar. One
+        all_gather over the world group's Gloo group gives every rank the same
+        facts, so every rank takes the same decision (the sidecar on all ranks
+        or on none) and the collectives that follow are entered by all. The
+        online build is the sidecar's fallback, at startup only: a missing,
+        mismatched or corrupt sidecar on any rank is not served, and every rank
+        builds online instead, with a warning naming each rank's problem and
+        how to export a sidecar; without a checkpoint to build from that is an
+        error. A sidecar that loads drops the fallback: a plan it does not hold
+        is an error.
+
+        Every rank must load the same sidecar (compared by its header digest).
+        """
+        from sglang.multimodal_gen import envs
+
+        world, dp, tp = _parallel_sizes()
+        # Whatever a rank can get wrong on its own is gathered first and refused
+        # on every rank alike: a rank raising here alone would leave the others
+        # waiting in the gather.
+        errors: list[str] = []
+        options = None
+        try:
             options = minimax_h3_adaln_options()
-            if options.direct and get_tp_world_size() > 1:
+        except Exception as exc:
+            errors.append(f"{exc}")
+        limits = (self.max_plans, self.max_plan_width)
+        configured = self.path is not None
+        if configured:
+            # Every read of this load (header, tensors, digest) opens the same file.
+            self.path = os.path.realpath(self.path)
+        digest = ""
+        sidecar = None
+        if configured:
+            before = _sidecar_digest(self.path)
+            sidecar = self._probe_sidecar(device)
+            digest = _sidecar_digest(self.path)
+            if sidecar == "" and digest != before:
+                # Replaced while it loaded: the table may come from either file.
+                sidecar = "the sidecar file changed while it was loading"
+        settings: dict = {}
+        if options is not None:
+            try:
+                settings = self._startup_settings(options, limits)
+            except Exception as exc:
+                errors.append(f"{exc}")
+        everyone = _gather_world(
+            {
+                "errors": errors,
+                "sidecar": sidecar,
+                "digest": digest,
+                "settings": settings,
+            }
+        )
+        plan = _adaln_preflight(everyone, sidecar_configured=configured)
+        if _world_rank() == 0:
+            logger.info(
+                "MiniMax H3 AdaLN startup (%d ranks, dp %d, tp %d; ONLINE=%s): %s",
+                world,
+                dp,
+                tp,
+                options.online.value,
+                plan.describe(self.path),
+            )
+        # Agreed alike from here on: every rank runs the same settings.
+        if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT and dp > 1:
+            raise ValueError(
+                f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT needs one data-parallel "
+                f"replica, not {dp}: the export run's ranks meet at one barrier. Export "
+                "once with dp 1; any dp can then serve the sidecar"
+            )
+        if plan.use_sidecar:
+            self.weight_files = None  # sidecar-only from here on
+            return
+        if options.direct and tp > 1 and self.weight_files is not None:
+            # Agreed alike: tp and ONLINE are the same on every rank.
+            raise ValueError(
+                f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE={options.online.value} builds "
+                f"with tensor parallelism 1 only (tp is {tp}): its ranks would need to "
+                "agree on every local read before their gathers. Use ONLINE=checkpoint "
+                "with tensor parallelism, or serve a sidecar"
+                + (f" ({'; '.join(plan.sidecar_problems)})" if self.path else "")
+            )
+        if self.path is not None:
+            # Loaded here but not on every rank, or failed here: start clean.
+            self.max_plans, self.max_plan_width = limits
+            self._forget_sidecar()
+            problems = "; ".join(plan.sidecar_problems)
+            if self.weight_files is None:
                 raise ValueError(
-                    f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE={options.online.value} "
-                    f"builds with tensor parallelism 1 only (tp is "
-                    f"{get_tp_world_size()}): its ranks would need to agree on every "
-                    "local read before their gathers. Use ONLINE=checkpoint with "
-                    "tensor parallelism"
+                    f"MiniMax H3 AdaLN sidecar {self.path} cannot be used ({problems}); "
+                    f"{ADALN_EXPORT_HINT}"
                 )
+            logger.warning(
+                "MiniMax H3 AdaLN sidecar %s cannot be used (%s); building the AdaLN table "
+                "online from the checkpoint instead, on every rank. %s",
+                self.path,
+                problems,
+                ADALN_EXPORT_HINT[0].upper() + ADALN_EXPORT_HINT[1:],
+            )
+            self.path = None
+        self._load_online(device)
+
+    def _startup_settings(self, options, limits) -> dict:
+        """The settings every rank's collectives depend on; they must agree across ranks."""
+        from sglang.multimodal_gen import envs
+
+        return {
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT set": bool(
+                envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT
+            ),
+            "AdaLN precision (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32)": self.precision,
+            "AdaLN GPU plans x plan width": limits,
+            "AdaLN host tier bytes": self.host_cache_bytes,
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": options.online.value,
+        }
+
+    def _probe_sidecar(self, device: torch.device) -> str:
+        """Load this rank's sidecar; "" when it loaded, else why not (it is never served)."""
+        try:
+            self._load_plan_sidecar(device)
+        except (
+            Exception
+        ) as exc:  # missing, mismatched, malformed, corrupt: all reported
+            return f"{exc}" if str(exc) else type(exc).__name__
+        return ""
+
+    def _forget_sidecar(self) -> None:
+        """Undo what a sidecar load set up, before the online build allocates.
+
+        The table buffers go first, so the online table does not sit next to a
+        discarded sidecar table in device memory.
+        """
+        self._buffers.clear()
+        self._slots.clear()
+        self._free_slots = list(range(self.max_plans))
+
+    def _load_online(self, device: torch.device) -> None:
+        # Local allocations first, agreed by every rank before the host tier's
+        # size agreement below.
+        problem = None
+        try:
             self._allocate(device)
-            if self.host_cache_bytes > 0:
-                self._host_tier = MiniMaxH3AdalnHostTier(
-                    num_layers=self.num_layers,
-                    block_width=self.block_width,
-                    final_width=self.final_width,
-                    capacity_bytes=self.host_cache_bytes,
-                    device=device,
-                )
-                self._host_tier.stats = self.stats
             if self._direct_build(device):
                 # Allocated at load, with the rest of the long-lived memory,
                 # rather than as pinned memory under a request.
                 self._reader = StagedDirectReader(
                     chunk_bytes=self._staging_bytes(), device=device
                 )
-                logger.info(
-                    "MiniMax H3 AdaLN online build: direct I/O with %.0f MiB pinned staging",
-                    self._reader.pinned_bytes / 2**20,
-                )
-            return
+        except Exception as exc:
+            problem = exc
+        _agree_world(problem, "allocating the online AdaLN table")
+        if self.host_cache_bytes > 0:
+            self._host_tier = MiniMaxH3AdalnHostTier(
+                num_layers=self.num_layers,
+                block_width=self.block_width,
+                final_width=self.final_width,
+                capacity_bytes=self.host_cache_bytes,
+                device=device,
+            )
+            self._host_tier.stats = self.stats
+        if self._reader is not None:
+            logger.info(
+                "MiniMax H3 AdaLN online build: direct I/O with %.0f MiB pinned staging",
+                self._reader.pinned_bytes / 2**20,
+            )
+
+    def _load_plan_sidecar(self, device: torch.device) -> None:
         if not os.path.isfile(self.path):
             raise ValueError(f"MiniMax H3 AdaLN cache does not exist: {self.path}")
 
-        with safe_open(self.path, framework="pt", device="cpu") as cache_file:
-            metadata = cache_file.metadata() or {}
-            if metadata.get("format_version") != self._FORMAT_VERSION:
-                raise ValueError(
-                    "MiniMax H3 AdaLN cache has an unsupported or missing format_version"
-                )
-            cache_variant = metadata.get("model_variant")
-            if self.model_variant is not None and cache_variant != self.model_variant:
-                raise ValueError(
-                    "MiniMax H3 AdaLN cache model_variant does not match the loaded "
-                    f"variant ({cache_variant!r} != {self.model_variant!r})"
-                )
-            plan_timesteps = cache_file.get_tensor("plan_timesteps")
-            plan_lengths = cache_file.get_tensor("plan_lengths")
-            block_params = cache_file.get_tensor("block_params")
-            final_params = cache_file.get_tensor("final_params")
+        plan_timesteps, plan_lengths, block_params, final_params = self._read_sidecar(
+            device
+        )
 
         if (
             plan_timesteps.dtype != _FP32_DTYPE
@@ -639,6 +1002,186 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.register_buffer("plan_lengths", plan_lengths.to(device), persistent=False)
         self.register_buffer("block_params", block_params.to(device), persistent=False)
         self.register_buffer("final_params", final_params.to(device), persistent=False)
+
+    _SIDECAR_TENSORS = (
+        "plan_timesteps",
+        "plan_lengths",
+        "block_params",
+        "final_params",
+    )
+
+    def _check_sidecar_metadata(self, metadata: dict[str, str]) -> None:
+        if metadata.get("format_version") != self._FORMAT_VERSION:
+            raise ValueError(
+                "MiniMax H3 AdaLN cache has an unsupported or missing format_version"
+            )
+        cache_variant = metadata.get("model_variant")
+        if self.model_variant is not None and cache_variant != self.model_variant:
+            raise ValueError(
+                "MiniMax H3 AdaLN cache model_variant does not match the loaded "
+                f"variant ({cache_variant!r} != {self.model_variant!r})"
+            )
+        self._check_sidecar_source(metadata)
+
+    def _check_sidecar_source(self, metadata: dict[str, str]) -> None:
+        """The sidecar must come from these weights, at this precision and tensor parallelism.
+
+        Its sha256 values only vouch for its own bytes. Checked when the
+        checkpoint is at hand (the online fallback's weight_files); sidecars
+        exported before the source was recorded load with a warning.
+        """
+        recorded = metadata.get("source_sha256")
+        if recorded is None:
+            logger.warning(
+                "MiniMax H3 AdaLN sidecar %s does not record the weights it was exported "
+                "from; it cannot be checked against this checkpoint (re-export to record it)",
+                self.path,
+            )
+            return
+        precision = metadata.get("precision")
+        if precision is not None and precision != self.precision:
+            raise ValueError(
+                f"the sidecar was built at precision {precision!r}, this server builds "
+                f"{self.precision!r} (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32)"
+            )
+        tp = metadata.get("tp_size")
+        if tp is not None and int(tp) != get_tp_world_size():
+            raise ValueError(
+                f"the sidecar was built at tensor parallelism {tp}, this server runs "
+                f"{get_tp_world_size()} (the GEMM shapes, and so the bits, differ)"
+            )
+        files = (
+            self.weight_files if self.weight_files is not None else self.source_files
+        )
+        if files is None:
+            logger.warning(
+                "MiniMax H3 AdaLN sidecar %s: no native-layout checkpoint to check it "
+                "against (a Diffusers-layout checkpoint); make sure it was exported "
+                "from these weights",
+                self.path,
+            )
+            return
+        if self._source_digest is None:
+            self._source_digest = _adaln_source_digest(files)
+        if self._source_digest is None:
+            logger.warning(
+                "MiniMax H3 AdaLN sidecar %s: the checkpoint has no native adaln_proj "
+                "tensors to check it against",
+                self.path,
+            )
+            return
+        if recorded != self._source_digest:
+            raise ValueError(
+                "the sidecar was exported from other weights (AdaLN source digest "
+                f"{recorded} != {self._source_digest} of this checkpoint)"
+            )
+
+    @staticmethod
+    def _verify_sidecar_tensor(
+        metadata: dict[str, str], name: str, tensor: torch.Tensor
+    ) -> bool:
+        """Check a CPU tensor against its recorded sha256; False when none is recorded."""
+        expected = metadata.get(f"sha256.{name}")
+        if expected is None:
+            return False
+        raw = tensor.contiguous().reshape(-1).view(torch.uint8).numpy()
+        if hashlib.sha256(memoryview(raw)).hexdigest() != expected:
+            raise _SidecarIntegrityError(
+                f"MiniMax H3 AdaLN cache {name} fails its sha256"
+            )
+        return True
+
+    def _read_sidecar(self, device: torch.device) -> tuple[torch.Tensor, ...]:
+        """plan_timesteps, plan_lengths (CPU) and the two slabs.
+
+        With direct I/O the slabs stream into ``device`` memory through pinned
+        staging and are checked against the sidecar's sha256 metadata on the
+        way; otherwise they come through safetensors on the CPU.
+        """
+        from sglang.multimodal_gen import envs
+
+        _, metadata = read_safetensors_header(self.path)
+        self._check_sidecar_metadata(metadata)
+        verify = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY
+        if device.type == "cuda":
+            try:
+                return self._read_sidecar_direct(device, metadata, verify=verify)
+            except _SidecarIntegrityError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "MiniMax H3 AdaLN sidecar: direct I/O failed (%s); reading %s "
+                    "through safetensors instead",
+                    exc,
+                    self.path,
+                )
+        with safe_open(self.path, framework="pt", device="cpu") as cache_file:
+            tensors = tuple(
+                cache_file.get_tensor(name) for name in self._SIDECAR_TENSORS
+            )
+        if verify:
+            for name, tensor in zip(self._SIDECAR_TENSORS, tensors):
+                self._verify_sidecar_tensor(metadata, name, tensor)
+        return tensors
+
+    def _read_sidecar_direct(
+        self, device: torch.device, metadata: dict[str, str], *, verify: bool
+    ) -> tuple[torch.Tensor, ...]:
+        extents, _ = read_safetensors_header(self.path)
+        missing = [name for name in self._SIDECAR_TENSORS if name not in extents]
+        if missing:
+            raise ValueError(f"MiniMax H3 AdaLN cache lacks {missing}")
+        plan_timesteps = read_small_tensor(extents["plan_timesteps"])
+        plan_lengths = read_small_tensor(extents["plan_lengths"])
+        checked = 0
+        if verify:
+            checked += self._verify_sidecar_tensor(
+                metadata, "plan_timesteps", plan_timesteps
+            )
+            checked += self._verify_sidecar_tensor(
+                metadata, "plan_lengths", plan_lengths
+            )
+        slabs = {
+            name: torch.empty(
+                extents[name].shape, dtype=extents[name].dtype, device=device
+            )
+            for name in ("block_params", "final_params")
+        }
+        reader = StagedDirectReader(chunk_bytes=self._staging_bytes(), device=device)
+        # The copy stream writes memory the current stream allocated.
+        reader.stream.wait_stream(torch.cuda.current_stream(device))
+        try:
+            for name in ("block_params", "final_params"):
+                extent = extents[name]
+                slab = slabs[name]
+                expected = metadata.get(f"sha256.{name}") if verify else None
+                digest = hashlib.sha256() if expected is not None else None
+                reader.read_into(
+                    extent, slab.reshape(-1).view(torch.uint8), digest=digest
+                )
+                if digest is not None:
+                    if digest.hexdigest() != expected:
+                        raise _SidecarIntegrityError(
+                            f"MiniMax H3 AdaLN cache {name} fails its sha256"
+                        )
+                    checked += 1
+            torch.cuda.current_stream(device).wait_event(reader.record())
+            logger.info(
+                "MiniMax H3 AdaLN sidecar %s: %s through %.0f MiB pinned staging; "
+                "sha256 checked for %d of 4 tensors",
+                self.path,
+                reader.stats.describe(),
+                reader.pinned_bytes / 2**20,
+                checked,
+            )
+        finally:
+            reader.release()
+        return (
+            plan_timesteps,
+            plan_lengths,
+            slabs["block_params"],
+            slabs["final_params"],
+        )
 
     def _allocate(self, device: torch.device) -> None:
         """Empty slab for the rebuild path; its pointers must never move.
@@ -690,8 +1233,12 @@ class MiniMaxH3AdalnCache(nn.Module):
         *,
         embed: Callable[[torch.Tensor], torch.Tensor],
         keys: list[tuple[int, ...]] | None = None,
+        exportable: bool = True,
     ) -> None:
         """Fill every plan this request will look up, in one streaming pass.
+
+        exportable: False for a warmup request, which an export run must not
+        write out instead of the request it is meant for.
 
         Each plan keeps its own timestep count as the GEMM batch size, because
         cuBLAS selects kernels by shape and the selection is not monotonic in M:
@@ -704,6 +1251,24 @@ class MiniMaxH3AdalnCache(nn.Module):
         missing, so a request builds everything it needs before denoising rather
         than filling in step by step.
         """
+        exporting = self._export_due(exportable)
+        try:
+            wanted = self._build_plans(step_timesteps, embed=embed, keys=keys)
+        except Exception as exc:
+            if not exporting:
+                raise
+            # Every rank of an export run meets in the export's gather; one whose
+            # build failed must not leave the others waiting there.
+            _agree_world(exc, "the export run's AdaLN build")
+            raise
+        if exporting:
+            _agree_world(None, "the export run's AdaLN build")
+            self._maybe_export(wanted)
+
+    def _build_plans(
+        self, step_timesteps, *, embed, keys
+    ) -> dict[tuple[int, ...], torch.Tensor]:
+        """build() up to the export: makes the request's plans present; returns them by key."""
         if keys is None:
             keys = [_plan_key(timesteps) for timesteps in step_timesteps]
         # A build prefetched at request start lands first (or is dropped).
@@ -721,7 +1286,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             self.stats.gpu_hit_plans += len(wanted)
             if self._host_tier is not None:
                 self._host_tier.register_group(group_key=group_key, keys=wanted)
-            return
+            return wanted
         if len(wanted) > self.max_plans:
             raise ValueError(
                 f"MiniMax H3 AdaLN rebuild needs {len(wanted)} plans but the "
@@ -745,7 +1310,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             if self._host_tier.has_all(missing):
                 self._swap_in_from_host(wanted=wanted, missing=missing)
                 self._host_tier.register_group(group_key=group_key, keys=wanted)
-                return
+                return wanted
 
         device = self.plan_lengths.device
         pending_slots, slots = self._prepare_slots(
@@ -796,6 +1361,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                 time.perf_counter() - began,
                 self._describe_build(report),
             )
+        return wanted
 
     def _prepare_slots(
         self,
@@ -1234,6 +1800,99 @@ class MiniMaxH3AdalnCache(nn.Module):
             self._describe_build(pending.report),
         )
 
+    # -- sidecar export ----------------------------------------------------------------------------
+
+    def _export_due(self, exportable: bool) -> bool:
+        """Whether this build is an export run's request (its first non-warmup one)."""
+        from sglang.multimodal_gen import envs
+
+        return bool(
+            envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT
+            and exportable
+            and not self._exported
+            and self.weight_files is not None
+        )
+
+    def _maybe_export(
+        self, wanted: dict[tuple[int, ...], torch.Tensor], exportable: bool = True
+    ) -> None:
+        """Offline export run: rank 0 writes this table as a sidecar, then the request ends.
+
+        An "early exit" of the first request, right after its AdaLN build and
+        before denoising; it shares the build code with the online fallback
+        but is not part of serving. Warmup requests are skipped. Every rank
+        raises the same MiniMaxH3AdalnExportFinished, carrying rank 0's outcome.
+        """
+        from sglang.multimodal_gen import envs
+
+        path = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT
+        if not path or not exportable or self._exported or self.weight_files is None:
+            return
+        self._exported = True
+        distributed = torch.distributed.is_initialized()
+        outcome = f"sidecar written to {path}"
+        if not distributed or torch.distributed.get_rank() == 0:
+            try:
+                self._export(path, wanted)
+            except Exception as exc:  # other ranks are waiting at the barrier
+                outcome = f"export to {path} failed: {exc}"
+                logger.error("MiniMax H3 AdaLN %s", outcome)
+        # Every rank waits for rank 0's write and reports its actual outcome.
+        outcome = _gather_world({"outcome": outcome})[0]["outcome"]
+        logger.info(
+            "MiniMax H3 AdaLN export run finished; ending the request before denoising"
+        )
+        raise MiniMaxH3AdalnExportFinished(
+            f"MiniMax H3 AdaLN export run: {outcome}; the request ends before denoising "
+            "(SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT)"
+        )
+
+    def _export(self, path: str, wanted: dict[tuple[int, ...], torch.Tensor]) -> None:
+        keys = list(wanted)
+        lengths = [wanted[key].numel() for key in keys]
+        width = max(lengths)
+        device = self.block_params.device
+        index = torch.tensor(
+            [self._slots[key] for key in keys], dtype=torch.int64, device=device
+        )
+        block = self.block_params.index_select(0, index)[:, :width].cpu()
+        final = self.final_params.index_select(0, index)[:, :width].cpu()
+        timesteps = self.plan_timesteps.index_select(0, index)[:, :width].cpu()
+        for row, length in enumerate(lengths):
+            # Rows past a plan's length are never read; keep them deterministic.
+            block[row, length:] = 0
+            final[row, length:] = 0
+            timesteps[row, length:] = 0
+        began = time.perf_counter()
+        write_aligned_safetensors(
+            path,
+            [
+                ("block_params", block),
+                ("final_params", final),
+                ("plan_timesteps", timesteps),
+                ("plan_lengths", torch.tensor(lengths, dtype=torch.int64)),
+            ],
+            {
+                "format_version": self._FORMAT_VERSION,
+                "model_variant": str(self.model_variant or ""),
+                "producer": "sglang MiniMax-H3 online AdaLN build",
+                "precision": self.precision,
+                "tp_size": str(get_tp_world_size()),
+                "source_sha256": self._source_digest
+                or _adaln_source_digest(self.weight_files),
+                "num_plans": str(len(keys)),
+                "plan_width": str(width),
+            },
+        )
+        logger.info(
+            "MiniMax H3 AdaLN export: %d plan(s) x %d timestep(s), %.2f GiB, to %s in %.1f s",
+            len(keys),
+            width,
+            (block.numel() + final.numel()) * 2 / 2**30,
+            path,
+            time.perf_counter() - began,
+        )
+
     def _allocate_slots(
         self,
         *,
@@ -1381,9 +2040,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         for key in keys:
             slot = self._slots.get(key)
             if slot is None:
-                raise ValueError(
-                    "MiniMax H3 AdaLN cache does not cover the request timestep plan"
-                )
+                raise ValueError(_UNCOVERED)
             slots.append(slot)
         return torch.tensor(slots, dtype=torch.int64, device=self.plan_lengths.device)
 
@@ -1392,16 +2049,12 @@ class MiniMaxH3AdalnCache(nn.Module):
         if num_timesteps > self.plan_timesteps.shape[1]:
             # Without this the slice below silently clamps and the comparison
             # dies on a shape mismatch instead of the real reason.
-            raise ValueError(
-                "MiniMax H3 AdaLN cache does not cover the request timestep plan"
-            )
+            raise ValueError(_UNCOVERED)
         matches = self.plan_lengths.eq(num_timesteps) & self.plan_timesteps[
             :, :num_timesteps
         ].eq(unique_timesteps).all(dim=-1)
         if not bool(matches.any()):
-            raise ValueError(
-                "MiniMax H3 AdaLN cache does not cover the request timestep plan"
-            )
+            raise ValueError(_UNCOVERED)
         return matches.to(torch.int64).argmax()
 
     def begin_step(

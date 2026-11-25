@@ -2300,7 +2300,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         return projected
 
     def prepare_adaln_plans(
-        self, step_timesteps: list[torch.Tensor]
+        self,
+        step_timesteps: list[torch.Tensor],
+        exportable: bool = True,
     ) -> torch.Tensor | None:
         """Fill the AdaLN cache for this request before denoising starts.
 
@@ -2318,7 +2320,12 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
         if cache.weight_files is not None:
-            cache.build(step_timesteps, embed=self._adaln_embed, keys=keys)
+            cache.build(
+                step_timesteps,
+                embed=self._adaln_embed,
+                keys=keys,
+                exportable=exportable,
+            )
         return cache.resolve_slots(step_timesteps, keys=keys)
 
     @property
@@ -2369,11 +2376,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             return
         if cache.weight_files is None:
             raise ValueError(
-                "MiniMax H3 was started with a prebuilt AdaLN sidecar "
+                "MiniMax H3 is serving a prebuilt AdaLN sidecar "
                 "(--minimax-h3-adaln-cache-path), which is built offline from "
                 "the startup checkpoint and cannot be regenerated online; "
-                "rebuild the sidecar against the new weights and restart, or "
-                "serve with --minimax-h3-adaln-online"
+                "export a sidecar from the new weights and restart, or serve "
+                "with --minimax-h3-adaln-online and no sidecar"
             )
         if weights_path is None:
             raise ValueError(
@@ -2492,6 +2499,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         adaln_cache_path: str | None = None,
         adaln_cache_model_variant: str | None = None,
         adaln_weight_files: list[str] | None = None,
+        adaln_source_files: list[str] | None = None,
         adaln_plan_width: int = MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
         adaln_max_plans: int = 64,
         adaln_host_cache_bytes: int = 0,
@@ -2639,6 +2647,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 path=adaln_cache_path,
                 model_variant=adaln_cache_model_variant,
                 weight_files=adaln_weight_files,
+                source_files=adaln_source_files,
                 max_plans=adaln_max_plans,
                 max_plan_width=adaln_plan_width,
                 host_cache_bytes=adaln_host_cache_bytes,
