@@ -741,6 +741,10 @@ class ServerArgs(DisaggServerArgsMixin):
             "minimax_h3_adaln_host_cache_gb"
         ):
             self.minimax_h3_adaln_host_cache_gb = override
+        elif override is None and not self.is_arg_explicitly_set(
+            "minimax_h3_adaln_host_cache_gb"
+        ):
+            self._size_minimax_h3_adaln_host_tier()
         # Warn, not raise: config-file and from_kwargs construction mark every
         # provided key as explicit, so a shared base config pinning the
         # default (or 0) must not fail non-online launches.
@@ -751,6 +755,49 @@ class ServerArgs(DisaggServerArgsMixin):
                 "--minimax-h3-adaln-host-cache-gb only takes effect with "
                 "--minimax-h3-adaln-online; ignoring it"
             )
+
+    def _size_minimax_h3_adaln_host_tier(self) -> None:
+        """Size the AdaLN host tier from the declared schedules, if any.
+
+        One schedule always fits the GPU slab and is never evicted, so its
+        tier would only be written and never read: 0. Several schedules need
+        room for each one's plan set (steps x plan width pages, an upper bound).
+        """
+        from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+            minimax_h3_adaln_page_bytes,
+            minimax_h3_adaln_schedule_steps,
+        )
+
+        try:
+            steps = minimax_h3_adaln_schedule_steps(
+                envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS
+            )
+        except ValueError as exc:
+            # Refused at DiT load, on every rank alike; a node exiting here would
+            # leave the others waiting for it.
+            logger.warning("MiniMax H3 AdaLN host tier not sized: %s", exc)
+            return
+        if not steps:
+            return
+        if len(steps) == 1:
+            size_gb = 0.0
+        else:
+            arch = getattr(
+                getattr(getattr(self, "pipeline_config", None), "dit_config", None),
+                "arch_config",
+                None,
+            )
+            page = minimax_h3_adaln_page_bytes(
+                int(getattr(arch, "num_layers", 50)),
+                int(getattr(arch, "hidden_size", 5376)),
+            )
+            size_gb = sum(steps) * self.minimax_h3_adaln_plan_width * page / 1e9
+        logger.info(
+            "MiniMax H3 AdaLN host tier sized from schedule steps %s: %.2f GB",
+            steps,
+            size_gb,
+        )
+        self.minimax_h3_adaln_host_cache_gb = size_gb
 
     def _validate_scheduler_rpc_timeout(self) -> None:
         timeout = self.scheduler_rpc_timeout

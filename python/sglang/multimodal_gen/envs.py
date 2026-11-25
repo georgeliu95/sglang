@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB: float | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS: str | None = None
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None = None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
@@ -319,6 +320,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # evicted from the GPU slab (never with a single schedule).
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB": _lazy_optional_float(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB"
+    ),
+    # Comma-separated step counts of the schedules a deployment serves (e.g.
+    # "50"). Sizes the online AdaLN cache from them instead of fixed numbers:
+    # GPU slab plans = the longest schedule, host tier = 0 for a single
+    # schedule (the slab never evicts it). Explicit settings still win.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS"
     ),
     # Fraction of denoising steps that run both CFG branches before reusing the
     # last conditional-minus-unconditional residual. Keep 1.0 to disable.

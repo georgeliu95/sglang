@@ -8,6 +8,9 @@ import torch
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    minimax_h3_adaln_gpu_plans,
+)
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
@@ -467,9 +470,9 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             init_params["adaln_plan_width"] = (
                 component_server_args.minimax_h3_adaln_plan_width
             )
-            init_params["adaln_max_plans"] = (
-                envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
-            )
+            max_plans = minimax_h3_adaln_gpu_plans()
+            logger.info("MiniMax H3 AdaLN GPU slab: %d plans", max_plans)
+            init_params["adaln_max_plans"] = max_plans
             init_params["adaln_host_cache_bytes"] = int(
                 component_server_args.minimax_h3_adaln_host_cache_gb * 1e9
             )
