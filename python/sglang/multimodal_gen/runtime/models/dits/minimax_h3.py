@@ -2318,16 +2318,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
         if cache.weight_files is not None:
-
-            def embed(timesteps: torch.Tensor) -> torch.Tensor:
-                out = nn.functional.silu(self.time_embedder(timesteps))
-                # 'match' replicates forward's bf16 cast bit-exactly; 'fp32'
-                # keeps the embedding in fp32 for the one-time projection.
-                if cache.precision == "match":
-                    out = out.to(_BF16_DTYPE)
-                return out
-
-            cache.build(step_timesteps, embed=embed, keys=keys)
+            cache.build(step_timesteps, embed=self._adaln_embed, keys=keys)
         return cache.resolve_slots(step_timesteps, keys=keys)
 
     @property
@@ -2335,6 +2326,32 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         """The precomputed AdaLN table, or None (adaln_proj stays resident)."""
         holder = self.__dict__.get("_adaln_cache_holder")
         return holder[0] if holder else None
+
+    def _adaln_embed(self, timesteps: torch.Tensor) -> torch.Tensor:
+        out = nn.functional.silu(self.time_embedder(timesteps))
+        # 'match' replicates forward's bf16 cast bit-exactly; 'fp32' keeps the
+        # embedding in fp32 for the one-time projection.
+        if self.adaln_cache.precision == "match":
+            out = out.to(_BF16_DTYPE)
+        return out
+
+    def prefetch_adaln_plans(self, step_timesteps: list[torch.Tensor]) -> bool:
+        """Start the online AdaLN build for a request's plans in the background.
+
+        prepare_adaln_plans() later joins it; plans it did not cover (or a
+        dropped prefetch) are built there as before. Returns True when a
+        background build started.
+        """
+        cache = self.adaln_cache
+        if cache is None or cache.weight_files is None:
+            return False
+        embedder = next(self.time_embedder.parameters(), None)
+        if embedder is None or embedder.device != cache.plan_lengths.device:
+            # The DiT is not on the compute device yet (CPU offload moves it per
+            # request): the build runs at denoise start instead.
+            return False
+        keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
+        return cache.start_build(step_timesteps, embed=self._adaln_embed, keys=keys)
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:
         if self._adaln_precomputed:

@@ -25,7 +25,7 @@ class MiniMaxH3AdalnOptions:
 
     @property
     def direct(self) -> bool:
-        """O_DIRECT reads, layer pipeline and batched GEMM."""
+        """O_DIRECT reads, layer pipeline, batched GEMM and request-start prefetch."""
         return self.online is not MiniMaxH3AdalnOnline.CHECKPOINT
 
 

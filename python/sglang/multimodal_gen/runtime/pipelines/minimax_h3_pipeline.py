@@ -6,6 +6,9 @@ import shutil
 from dataclasses import replace
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    minimax_h3_adaln_options,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
@@ -170,9 +173,30 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             if release_metadata is not None
             else None
         )
+        timestep_stage = MiniMaxH3TimestepPreparationStage(
+            sigma_shift_scales=sigma_shift_scales,
+            dmd_denoising_steps=(
+                release_metadata.dmd_denoising_steps
+                if release_metadata is not None
+                else None
+            ),
+            pdd_heads=getattr(self, "pdd_heads", None),
+        )
         self.add_stage(InputValidationStage())
         if release_metadata is not None:
             self.add_stage(MiniMaxH3PartitionAdmissionStage(release_metadata))
+        if minimax_h3_adaln_options().direct:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.adaln_prefetch import (
+                MiniMaxH3AdalnPrefetchStage,
+            )
+
+            # Before text encoding, so the AdaLN build overlaps it.
+            self.add_stage(
+                MiniMaxH3AdalnPrefetchStage(
+                    transformer=self.get_module("transformer"),
+                    timestep_stage=timestep_stage,
+                )
+            )
         self.add_stage(
             MiniMaxH3TextEncodingStage(
                 text_encoder=self.get_module("text_encoder"),
@@ -193,17 +217,7 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             )
         )
         self.add_stage(MiniMaxH3LatentPreparationStage())
-        self.add_stage(
-            MiniMaxH3TimestepPreparationStage(
-                sigma_shift_scales=sigma_shift_scales,
-                dmd_denoising_steps=(
-                    release_metadata.dmd_denoising_steps
-                    if release_metadata is not None
-                    else None
-                ),
-                pdd_heads=getattr(self, "pdd_heads", None),
-            )
-        )
+        self.add_stage(timestep_stage)
         self.add_stage(
             MiniMaxH3DenoisingStage(
                 transformer=self.get_module("transformer"),

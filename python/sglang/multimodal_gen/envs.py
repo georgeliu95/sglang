@@ -338,7 +338,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   STAGING_MIB each and copied H2D on a copy stream, layers double-buffered
     #   so the next read overlaps the current projections; same-width plans
     #   projected in one GEMM where cuBLAS gives the per-plan bits (checked on
-    #   every build). No page cache is left behind. The table per plan.
+    #   every build); plain text-to-video-audio requests start the build when
+    #   they arrive. No page cache is left behind. The table per plan.
     # Default checkpoint.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": _lazy_str(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE"

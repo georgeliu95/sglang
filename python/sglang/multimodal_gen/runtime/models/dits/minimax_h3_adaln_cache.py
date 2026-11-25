@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import os
 import struct
+import threading
 import time
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from typing import Callable
 
 import msgspec
@@ -405,6 +407,22 @@ def _all_ranks_min(value: int) -> int:
     return int(probe.item())
 
 
+def _numerics_state() -> tuple:
+    """Process-global switches that can change a GEMM's bits.
+
+    A prefetched build computes the timestep embedding at request start, the
+    serial build at denoise start; the two are interchangeable only when these
+    switches agree at both points.
+    """
+    matmul = torch.backends.cuda.matmul
+    return (
+        matmul.allow_tf32,
+        torch.get_float32_matmul_precision(),
+        matmul.allow_bf16_reduced_precision_reduction,
+        matmul.allow_fp16_reduced_precision_reduction,
+    )
+
+
 # Plans per batched GEMM for two-timestep plans, largest first. cuBLAS picks
 # kernels by M; against the runtime's M == 2, M == 4/8/16/64/96 were found
 # bit-identical and M == 32 not (see build()), so 16-plan batches are skipped.
@@ -439,6 +457,22 @@ def _gemm_jobs(
         jobs.append(pairs[position : position + count])
         position += count
     return jobs
+
+
+@dataclass
+class _PendingBuild:
+    """An online build running in the background since request start."""
+
+    wanted: OrderedDict[tuple[int, ...], torch.Tensor]
+    missing: dict[tuple[int, ...], torch.Tensor]
+    assignments: dict[tuple[int, ...], int]
+    slots: list[tuple[int, int, torch.Tensor]]
+    numerics: tuple
+    started: float
+    thread: threading.Thread | None = None
+    done: torch.cuda.Event | None = None
+    error: BaseException | None = None
+    report: dict = field(default_factory=dict)
 
 
 class MiniMaxH3AdalnCache(nn.Module):
@@ -507,6 +541,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._weight_index: dict[str, TensorExtent] | None = None
         # None until the first batched build checked itself against per-plan GEMMs.
         self._batched_ok: bool | None = None
+        self._pending: _PendingBuild | None = None
 
     def _direct_build(self, device: torch.device) -> bool:
         """Whether the online build reads with O_DIRECT (ONLINE=direct)."""
@@ -671,6 +706,8 @@ class MiniMaxH3AdalnCache(nn.Module):
         """
         if keys is None:
             keys = [_plan_key(timesteps) for timesteps in step_timesteps]
+        # A build prefetched at request start lands first (or is dropped).
+        self._finish_pending()
         wanted: dict[tuple[int, ...], torch.Tensor] = {}
         for key, timesteps in zip(keys, step_timesteps):
             wanted.setdefault(key, timesteps)
@@ -899,7 +936,8 @@ class MiniMaxH3AdalnCache(nn.Module):
             weight_bytes = max(layers[i][0].nbytes for i in mine)
             bias_bytes = max(layers[i][1].nbytes for i in mine)
             # Written by the reader's copy stream, so allocated from its pool:
-            # no block another stream still uses is handed out under the copies.
+            # no block another stream still uses (the main thread keeps
+            # freeing while a prefetch runs) is handed out under the copies.
             with torch.cuda.stream(reader.stream):
                 weights = [
                     torch.empty(weight_bytes, dtype=torch.uint8, device=device)
@@ -1059,6 +1097,143 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._batched_ok = True
         return True
 
+    # -- prefetch at request start -----------------------------------------------------------------
+
+    def start_build(
+        self,
+        step_timesteps: list[torch.Tensor],
+        *,
+        embed: Callable[[torch.Tensor], torch.Tensor],
+        keys: list[tuple[int, ...]] | None = None,
+    ) -> bool:
+        """Begin building a request's plans in the background; build() joins it.
+
+        Only the direct-I/O path prefetches, only at tp 1 (no collectives off
+        the main thread) and only in 'match' precision (the fp32 guard flips
+        process-global switches). The embedding runs here, on the calling
+        thread, under the switches recorded for build() to compare against.
+        Returns False when nothing was started.
+        """
+        if (
+            self._pending is not None
+            or self.weight_files is None
+            or self._reader is None
+        ):
+            return False
+        if self.precision != "match" or get_tp_world_size() > 1:
+            return False
+        if keys is None:
+            keys = [_plan_key(timesteps) for timesteps in step_timesteps]
+        wanted: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
+        for key, timesteps in zip(keys, step_timesteps):
+            wanted.setdefault(key, timesteps)
+        missing = {k: v for k, v in wanted.items() if k not in self._slots}
+        startable = (
+            bool(missing)
+            and len(wanted) <= self.max_plans
+            and max(t.numel() for t in wanted.values()) <= self.max_plan_width
+            and not (self._host_tier is not None and self._host_tier.has_all(missing))
+        )
+        if not startable:
+            return False
+        device = self.plan_lengths.device
+        assignments, slots = self._prepare_slots(
+            wanted=wanted, missing=missing, embed=embed, device=device
+        )
+        try:
+            pending = self._start_pending(wanted, missing, assignments, slots, device)
+        except BaseException:
+            self._free_slots.extend(assignments.values())
+            raise
+        self._pending = pending
+        logger.info(
+            "MiniMax H3 AdaLN prefetch: building %d plan(s) in the background",
+            len(missing),
+        )
+        return True
+
+    def _start_pending(
+        self, wanted, missing, assignments, slots, device
+    ) -> _PendingBuild:
+        """The background build of start_build's reserved slots, started."""
+        after = torch.cuda.Event()
+        after.record(torch.cuda.current_stream(device))
+        pending = _PendingBuild(
+            wanted=wanted,
+            missing=missing,
+            assignments=assignments,
+            slots=slots,
+            numerics=_numerics_state(),
+            started=time.perf_counter(),
+        )
+
+        def run() -> None:
+            try:
+                if device.index is not None:
+                    torch.cuda.set_device(device)
+                pending.done, pending.report = self._project_plans_direct(
+                    slots,
+                    tp_size=1,
+                    tp_rank=0,
+                    device=device,
+                    after=after,
+                )
+                pending.done.synchronize()
+                pending.report["build_s"] = time.perf_counter() - pending.started
+            except BaseException as exc:  # surfaced by _finish_pending
+                pending.error = exc
+
+        pending.thread = threading.Thread(
+            target=run, name="minimax-h3-adaln-prefetch", daemon=True
+        )
+        pending.thread.start()
+        return pending
+
+    def _discard_pending(self) -> None:
+        """Join a prefetch left by a failed request and drop it: its plans come from the old weights."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        pending.thread.join()
+        if pending.done is not None:
+            pending.done.synchronize()
+        self._free_slots.extend(pending.assignments.values())
+
+    def _finish_pending(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        joined = time.perf_counter()
+        pending.thread.join()
+        waited = time.perf_counter() - joined
+        if pending.error is None and _numerics_state() != pending.numerics:
+            pending.error = RuntimeError(
+                "GEMM numerics switches changed between request start and denoising"
+            )
+        if pending.error is not None:
+            # Lengths never flipped, so the slots stayed invisible.
+            self._free_slots.extend(pending.assignments.values())
+            logger.warning(
+                "MiniMax H3 AdaLN prefetch dropped (%s); building at denoise start",
+                pending.error,
+            )
+            return
+        torch.cuda.current_stream(self.plan_lengths.device).wait_event(pending.done)
+        self._commit(
+            wanted=pending.wanted,
+            missing=pending.missing,
+            assignments=pending.assignments,
+            slots=pending.slots,
+        )
+        logger.info(
+            "MiniMax H3 AdaLN prefetch: %d plan(s) built in %.2f s from request start; "
+            "denoising waited %.2f s for it; %s",
+            len(pending.missing),
+            pending.report.get("build_s", float("nan")),
+            waited,
+            self._describe_build(pending.report),
+        )
+
     def _allocate_slots(
         self,
         *,
@@ -1127,6 +1302,7 @@ class MiniMaxH3AdalnCache(nn.Module):
 
     def invalidate(self) -> None:
         """Drop every cached plan; call between requests after a weight swap."""
+        self._discard_pending()
         self._weight_index = None  # the next direct build indexes the new weight_files
         if self._reader is not None:
             # Open descriptors would keep reading a replaced file's old inode.

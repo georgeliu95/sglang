@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Direct-I/O AdaLN build (minimax_h3_adaln_io)."""
+"""Direct-I/O AdaLN build and prefetch (minimax_h3_adaln_io)."""
 
 import hashlib
 import json
@@ -24,6 +24,7 @@ from sglang.multimodal_gen.runtime.models.dits import (
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MiniMaxH3AdalnCache,
     _gemm_jobs,
+    _plan_key,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_io import (
     StagedDirectReader,
@@ -168,6 +169,21 @@ def test_direct_batched_build_matches_reference(tmp_path, monkeypatch):
 
 
 @cuda
+def test_prefetch_matches_serial_build(tmp_path, monkeypatch):
+    plans = _schedule()
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    cache = _online(tmp_path)
+    assert cache.start_build(plans, embed=_embed)
+    assert not cache.start_build(plans, embed=_embed)  # one at a time
+    cache.build(plans, embed=_embed)  # joins the prefetch; everything hits
+    assert cache._pending is None
+    assert cache.stats.built_plans == len({_plan_key(p) for p in plans})
+    assert _same(_slabs(cache, plans), _slabs(reference, plans))
+
+
+@cuda
 def test_weight_swap_rebuilds_from_the_new_checkpoint(tmp_path, monkeypatch):
     plans = _schedule()
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
@@ -257,3 +273,34 @@ def test_malformed_sidecar_header_is_a_value_error(tmp_path):
     path.write_bytes(struct.pack("<Q", 2**64 - 1))
     with pytest.raises(ValueError, match="header length .* exceeds the file"):
         read_safetensors_header(str(path))
+
+
+@cuda
+def test_prefetch_thread_that_cannot_start_returns_its_slots(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    cache = _online(tmp_path)
+
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(adaln_cache.threading.Thread, "start", refuse)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        cache.start_build(plans, embed=_embed)
+    assert cache._pending is None and len(cache._free_slots) == cache.max_plans
+
+
+@cuda
+def test_prefetch_that_fails_after_reserving_returns_its_slots(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    cache = _online(tmp_path)
+
+    def no_event(*args, **kwargs):
+        raise RuntimeError("CUDA error: out of memory")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(torch.cuda, "Event", no_event)
+        with pytest.raises(RuntimeError, match="out of memory"):
+            cache.start_build(plans, embed=_embed)
+    assert cache._pending is None and len(cache._free_slots) == cache.max_plans
