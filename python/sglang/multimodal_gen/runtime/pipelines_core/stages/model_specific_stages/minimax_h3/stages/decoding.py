@@ -388,7 +388,32 @@ class MiniMaxH3DecodingStage(DecodingStage):
                 f"MiniMax H3 audio decode failed on rank 0: {owner_error}"
             )
         if replica_group is not None:
-            audio_payload = replica_group.broadcast_tensor_dict(audio_payload, src=0)
+            from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+                nccl_free,
+            )
+
+            if nccl_free():
+                # SGLANG_H3_NCCL_FREE: the payload (about 1 MiB of waveform) goes
+                # over the group's Gloo CPU group, then back to this rank's device.
+                if audio_payload is not None:
+                    audio_payload = {
+                        key: value.cpu() if isinstance(value, torch.Tensor) else value
+                        for key, value in audio_payload.items()
+                    }
+                audio_payload = replica_group.broadcast_tensor_dict(audio_payload, src=0)
+                if isinstance(audio_payload, dict):
+                    audio_payload = {
+                        key: (
+                            value.to(audio_latent.device)
+                            if isinstance(value, torch.Tensor)
+                            else value
+                        )
+                        for key, value in audio_payload.items()
+                    }
+            else:
+                audio_payload = replica_group.broadcast_tensor_dict(
+                    audio_payload, src=0
+                )
         if not isinstance(audio_payload, dict):
             raise RuntimeError("MiniMax H3 audio decode produced no output payload")
         audio_waveform = _required_tensor(
@@ -506,6 +531,15 @@ class MiniMaxH3DecodingStage(DecodingStage):
                         set_forward_context(current_timestep=0, attn_metadata=None),
                     ):
                         decoded = video_decode(visual_decode_latent, **decode_kwargs)
+                    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+                        check_transport,
+                        nccl_free,
+                    )
+
+                    if nccl_free():
+                        # The step loop's and the decode's spark_rdma gathers do
+                        # not block; raise any transport error once per request.
+                        check_transport()
                     if stream is not None:
                         output_file_paths = stream.finish()
                 except BaseException:

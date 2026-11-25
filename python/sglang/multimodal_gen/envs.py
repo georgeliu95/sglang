@@ -55,6 +55,9 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT: int = 20461
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB: int = 8
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: int = 128
+    SGLANG_H3_NCCL_FREE: bool = False
+    SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
+    SGLANG_H3_SPARK_GATHER_SLICE_MIB: int = 8
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY: bool = True
@@ -386,6 +389,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # communicator costs more than Gloo's slower copy. 0: always spark_rdma.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB": _lazy_int(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB", 128
+    ),
+    # GB10 delivery without NCCL: the process groups are Gloo, no PyNccl
+    # communicator is built, the two device collectives H3 still runs (the SP
+    # logits AllGather and the VAE decode tile AllGather) go over spark_rdma
+    # (ulysses_head_pipeline.spark_rdma.SparkCommunicator, set up on each group's
+    # Gloo CPU group), and the step-cache similarity scalars and the audio
+    # payload broadcast go over Gloo. Any other device-group collective on a CUDA
+    # tensor raises. spark_rdma is checked at startup on every rank; a failure
+    # stops the server (no fallback). Needs SGLANG_H3_RDMA_STATS=rdma and a 2-,
+    # 4- or 8-rank world.
+    "SGLANG_H3_NCCL_FREE": _lazy_bool("SGLANG_H3_NCCL_FREE"),
+    # First TCP port of the spark_rdma collectives' communicators (each takes
+    # 2 x (world - 1) + 2 ports from here, in creation order on every rank).
+    "SGLANG_H3_SPARK_COLLECTIVES_PORT": _lazy_int(
+        "SGLANG_H3_SPARK_COLLECTIVES_PORT", 20901
+    ),
+    # The spark_rdma AllGathers move bytes in slices of this many MiB per rank
+    # through one communicator per set of ranks: its registered host staging
+    # is bounded by the slice size whatever the tensor size.
+    "SGLANG_H3_SPARK_GATHER_SLICE_MIB": _lazy_int(
+        "SGLANG_H3_SPARK_GATHER_SLICE_MIB", 8
     ),
     # Offline export run ("early exit"): the first online build's AdaLN table
     # is written by rank 0 as a sidecar for --minimax-h3-adaln-cache-path

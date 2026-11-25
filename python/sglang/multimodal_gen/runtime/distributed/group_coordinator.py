@@ -80,6 +80,25 @@ def _get_unique_name(name: str) -> str:
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 
 
+def _refuse_device_collective(
+    coordinator: "GroupCoordinator", op: str, tensor: object
+) -> None:
+    """SGLANG_H3_NCCL_FREE: a device-group collective of a CUDA tensor has no
+    path (the groups are Gloo); fail loudly instead of a slow Gloo copy."""
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if (
+        coordinator.world_size > 1
+        and isinstance(tensor, torch.Tensor)
+        and tensor.is_cuda
+        and nccl_free()
+    ):
+        raise RuntimeError(
+            f"SGLANG_H3_NCCL_FREE: {op} of a CUDA tensor on group "
+            f"{coordinator.unique_name} has no NCCL-free path"
+        )
+
+
 # Opaque to torch.compile: Dynamo cannot trace the custom all-reduce's
 # communicator, so calling it inline breaks the graph at every row-parallel
 # layer. srt routes its all-reduce the same way; ops take the group by name.
@@ -393,6 +412,7 @@ class GroupCoordinator:
         value as the output.
         """
         # Bypass the function if we are using only 1 GPU.
+        _refuse_device_collective(self, "all_reduce", input_)
         if self.world_size == 1:
             return input_
         elif (
@@ -454,6 +474,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
             return input_
+        _refuse_device_collective(self, "all_gather", input_)
         assert -input_.dim() <= dim < input_.dim(), (
             f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         )
@@ -521,6 +542,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if world_size == 1:
             return input_
+        _refuse_device_collective(self, "gather", input_)
         assert -input_.dim() <= dim < input_.dim(), (
             f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         )
@@ -551,6 +573,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
+        _refuse_device_collective(self, "broadcast", input_)
         # Broadcast.
         if not input_.is_contiguous():
             input_ = input_.contiguous()
@@ -715,6 +738,7 @@ class GroupCoordinator:
                     )
                 else:
                     # use group for GPU tensors
+                    _refuse_device_collective(self, "broadcast_tensor_dict", tensor)
                     handle = torch.distributed.broadcast(
                         tensor, src=src_global_rank, group=group, async_op=True
                     )
@@ -745,6 +769,9 @@ class GroupCoordinator:
                         )
                     else:
                         # use group for GPU tensors
+                        _refuse_device_collective(
+                            self, "broadcast_tensor_dict", tensor
+                        )
                         handle = torch.distributed.broadcast(
                             tensor, src=src_global_rank, group=group, async_op=True
                         )
@@ -849,6 +876,7 @@ class GroupCoordinator:
     def send(self, tensor: torch.Tensor, dst: Optional[int] = None) -> None:
         """Send a tensor to the destination rank."""
         """NOTE: `dst` is the rank_in_group of the destination rank."""
+        _refuse_device_collective(self, "send", tensor)
         if dst is None:
             dst = self.group_next_rank
 
@@ -867,6 +895,7 @@ class GroupCoordinator:
             src = self.group_prev_rank
 
         tensor = torch.empty(size, dtype=dtype, device=self.device)
+        _refuse_device_collective(self, "recv", tensor)
         torch.distributed.recv(
             tensor,
             self.ranks[src],

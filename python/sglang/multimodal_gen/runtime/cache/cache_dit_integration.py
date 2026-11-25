@@ -73,6 +73,30 @@ def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Modul
     return transformer
 
 
+def _host_similarity_group(target_group):
+    """The Gloo CPU group with the same ranks as target_group (an SGLang SP or
+    TP device group) under SGLANG_H3_NCCL_FREE; None otherwise (device AVG)."""
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if not nccl_free():
+        return None
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_sp_group,
+        get_tp_group,
+    )
+
+    for getter in (get_sp_group, get_tp_group):
+        try:
+            coordinator = getter()
+        except AssertionError:
+            continue
+        if coordinator is not None and coordinator.device_group is target_group:
+            return coordinator.cpu_group
+    raise RuntimeError(
+        "SGLANG_H3_NCCL_FREE: no Gloo CPU group for the cache-dit similarity group"
+    )
+
+
 def _patch_cache_dit_similarity():
     from cache_dit.caching.cache_contexts import cache_manager
 
@@ -135,6 +159,18 @@ def _patch_cache_dit_similarity():
         else:
             mean_diff = (t1 - t2).abs().mean()
             mean_t1 = t1.abs().mean()
+
+        cpu_group = _host_similarity_group(target_group)
+        if cpu_group is not None:
+            # SGLANG_H3_NCCL_FREE: the decision is read on the host anyway, so the
+            # two scalars are reduced over the group's Gloo CPU group (fp32 sum /
+            # world size) and the step loop issues no device collective.
+            values = torch.stack([mean_diff.float(), mean_t1.float()]).cpu()
+            dist.all_reduce(values, op=dist.ReduceOp.SUM, group=cpu_group)
+            values /= dist.get_world_size(cpu_group)
+            diff = (values[0] / values[1]).item()
+            self.add_residual_diff(diff)
+            return diff < threshold
 
         dist.all_reduce(mean_diff, op=dist.ReduceOp.AVG, group=target_group)
         dist.all_reduce(mean_t1, op=dist.ReduceOp.AVG, group=target_group)

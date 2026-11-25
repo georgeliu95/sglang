@@ -284,6 +284,14 @@ def init_distributed_environment(
         logger.info(
             "Using %s backend for %s platform", backend, current_platform.device_name
         )
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if nccl_free() and backend != "gloo":
+        # GB10 delivery without NCCL: every process group is Gloo; the device
+        # collectives H3 runs go over spark_rdma (spark_collectives).
+        logger.info("SGLANG_H3_NCCL_FREE: Gloo process groups instead of %s", backend)
+        backend = "gloo"
+        device_id = None  # device_id only makes NCCL connect eagerly
 
     logger.debug(
         "world_size=%d rank=%d local_rank=%d "
@@ -435,6 +443,10 @@ def initialize_model_parallel(
         from sglang.multimodal_gen.runtime.platforms import current_platform
 
         backend = current_platform.get_torch_distributed_backend_str()
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if nccl_free():
+        backend = "gloo"  # every model-parallel device group too (no NCCL group objects)
     # Get world size and rank. Ensure some consistencies.
     assert torch.distributed.is_initialized()
     world_size: int = torch.distributed.get_world_size()
@@ -694,6 +706,18 @@ def maybe_init_distributed_environment_and_model_parallel(
         ring_degree=ring_degree,
         sequence_parallel_degree=sp_size,
     )
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+        check_environment,
+        nccl_free,
+        preflight,
+    )
+
+    if nccl_free():
+        check_environment()
+        # Fail at startup, on every rank, when spark_rdma cannot serve the
+        # groups whose device collectives it carries (no fallback).
+        preflight(get_sp_group())
+        preflight(get_decode_parallel_group_coordinator())
 
 
 def model_parallel_is_initialized() -> bool:

@@ -368,9 +368,18 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         # single equal-shape all-gather; the previous path paid for a barrier,
         # a shape all-gather, and then a padded data all-gather per temporal
         # clip.
-        gathered = get_decode_parallel_group_coordinator().all_gather(
-            stacked, separate_tensors=True
+        coordinator = get_decode_parallel_group_coordinator()
+        from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+            nccl_free,
+            spark_all_gather,
         )
+
+        if nccl_free():
+            gathered = list(
+                spark_all_gather(coordinator, stacked).chunk(tile_world_size, dim=0)
+            )
+        else:
+            gathered = coordinator.all_gather(stacked, separate_tensors=True)
 
         results = [None] * num_tiles
         for rank, rank_tensors in enumerate(gathered):
