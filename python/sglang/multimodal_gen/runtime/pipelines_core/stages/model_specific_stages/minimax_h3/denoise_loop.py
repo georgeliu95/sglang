@@ -255,6 +255,8 @@ class MiniMaxH3DenoiseBranch:
         sp_world_size = ulysses_world_size * ring_world_size
         sp_rank = ring_rank * ulysses_world_size + ulysses_rank
         token_tags_host = token_tags.view(-1).to(dtype=torch.long)
+        # Every row's AdaLN token type (padding reads visual), for adaln_step_combos.
+        self.adaln_token_tags = token_tags_host.cpu().clamp(min=0)
         subblock_sparse_query_block_mask = (
             _minimax_h3_subblock_sparse_query_block_mask(
                 video_query_indices.view(-1).to(dtype=torch.long),
@@ -417,6 +419,29 @@ class MiniMaxH3DenoiseBranch:
             block_combined_by_pattern[pattern] = block_combined
         return unique_cpu.to(device), inverse_indices, block_combined
 
+    def adaln_step_combos(
+        self, timestep_plan: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    ) -> list[frozenset[int]]:
+        """Per step, the AdaLN combined indices (timestep slot x 3 + token type)
+        the whole packed sequence addresses.
+
+        block_combined covers only this rank's rows; every rank must keep the
+        same AdaLN entries, so this uses all rows. One host pass per distinct
+        step pattern (the inverse-index tensors are shared per pattern).
+        """
+        by_pattern: dict[int, frozenset[int]] = {}
+        combos = []
+        for _, inverse_indices, _ in timestep_plan:
+            key = id(inverse_indices)
+            if key not in by_pattern:
+                combined = (
+                    self.adaln_token_tags
+                    + inverse_indices.cpu() * MINIMAX_H3_ADALN_MODALITY_NUM
+                )
+                by_pattern[key] = frozenset(torch.unique(combined).tolist())
+            combos.append(by_pattern[key])
+        return combos
+
     def prepare_timestep_plan(
         self,
         *,
@@ -545,9 +570,16 @@ def minimax_h3_denoise_loop(
     # Every step's timesteps are settled by now. Rebuilding AdaLN reads all
     # 24.2 GiB of adaln_proj whatever is missing, so fill the whole request in
     # one pass here instead of topping up step by step inside the loop.
+    # Only the entry layout keeps a subset of (timestep, token type) pairs; the
+    # combos cost a host pass per step pattern, so skip them otherwise.
+    step_combos = (
+        positive.adaln_step_combos(timestep_plan)
+        if getattr(model, "uses_adaln_step_combos", False)
+        else None
+    )
     # adaln_export: False for warmup, so an AdaLN export run writes the real request.
     adaln_plan_slots = model.prepare_adaln_plans(
-        [entry[0] for entry in timestep_plan], adaln_export
+        [entry[0] for entry in timestep_plan], step_combos, adaln_export
     )
 
     # match the scheduler's device-fp32 math once, then reuse one denoised

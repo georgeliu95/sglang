@@ -78,7 +78,22 @@ class MiniMaxH3AdalnPrefetchStage(PipelineStage):
         video = [float(v) for v in sigmas["video"]]
         audio = [float(v) for v in sigmas["audio"]]
         step_timesteps = []
+        # Only the entry layout keeps a subset of (timestep, token type) pairs.
+        entries = bool(getattr(model, "uses_adaln_step_combos", False))
+        step_combos = [] if entries else None
         for v, a in zip(video[:-1], audio[:-1]):
             pair = torch.tensor([1.0 - v, 1.0 - a], dtype=torch.float32)
-            step_timesteps.append(torch.unique(pair, sorted=True))
-        model.prefetch_adaln_plans(step_timesteps)
+            unique = torch.unique(pair, sorted=True)
+            values = unique.tolist()
+            video_slot = values.index(pair[0].item())
+            audio_slot = values.index(pair[1].item())
+            step_timesteps.append(unique)
+            if not entries:
+                continue
+            # Visual and text rows (and padding) carry the video timestep,
+            # audio rows the audio timestep: slot x 3 + type (0 visual,
+            # 1 text, 2 audio). Denoising checks this against the real layout.
+            step_combos.append(
+                frozenset({video_slot * 3, video_slot * 3 + 1, audio_slot * 3 + 2})
+            )
+        model.prefetch_adaln_plans(step_timesteps, step_combos)

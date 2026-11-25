@@ -748,6 +748,23 @@ class ServerArgs(DisaggServerArgsMixin):
             "minimax_h3_adaln_host_cache_gb"
         ):
             self._size_minimax_h3_adaln_host_tier()
+        from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+            minimax_h3_adaln_options,
+        )
+
+        try:
+            entry = minimax_h3_adaln_options().entry
+        except ValueError:  # refused at load, on every rank alike
+            entry = False
+        if entry and self.minimax_h3_adaln_host_cache_gb:
+            # The entry layout keeps its table on the device only; a host tier
+            # budget would be pinned (early pinning reserves it) and never used.
+            logger.info(
+                "MiniMax H3 AdaLN: the entry layout (ONLINE=direct-entry) has no host "
+                "tier; --minimax-h3-adaln-host-cache-gb %.2f is not used",
+                self.minimax_h3_adaln_host_cache_gb,
+            )
+            self.minimax_h3_adaln_host_cache_gb = 0.0
         # Warn, not raise: config-file and from_kwargs construction mark every
         # provided key as explicit, so a shared base config pinning the
         # default (or 0) must not fail non-online launches.

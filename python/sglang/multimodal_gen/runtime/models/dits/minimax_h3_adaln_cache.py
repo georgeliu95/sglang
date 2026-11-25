@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import struct
 import threading
@@ -704,6 +705,7 @@ class _PendingBuild:
     done: torch.cuda.Event | None = None
     error: BaseException | None = None
     report: dict = field(default_factory=dict)
+    writes: dict | None = None
 
 
 class MiniMaxH3AdalnCache(nn.Module):
@@ -729,6 +731,19 @@ class MiniMaxH3AdalnCache(nn.Module):
         precision: str = "match",
     ) -> None:
         super().__init__()
+        # To make the agreed online layout's cache if the startup decides on another class.
+        self._arguments = (
+            arch,
+            dict(
+                model_variant=model_variant,
+                weight_files=weight_files,
+                source_files=source_files,
+                max_plans=max_plans,
+                max_plan_width=max_plan_width,
+                host_cache_bytes=host_cache_bytes,
+                precision=precision,
+            ),
+        )
         if path is None and weight_files is None:
             raise ValueError(
                 "MiniMax H3 AdaLN cache needs a prebuilt sidecar (path), the "
@@ -782,7 +797,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._source_digest: str | None = None
 
     def _direct_build(self, device: torch.device) -> bool:
-        """Whether the online build reads with O_DIRECT (ONLINE=direct)."""
+        """Whether the online build reads with O_DIRECT (ONLINE=direct or direct-entry)."""
         return device.type == "cuda" and minimax_h3_adaln_options().direct
 
     @staticmethod
@@ -791,8 +806,8 @@ class MiniMaxH3AdalnCache(nn.Module):
 
         return max(1, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB) << 20
 
-    def load(self, device: torch.device) -> None:
-        """Load the sidecar or set up the online build, decided alike on every rank.
+    def load(self, device: torch.device) -> MiniMaxH3AdalnCache:
+        """Load the sidecar or set up the online build, decided alike on every rank; returns the cache to use.
 
         A startup preflight: each rank tries its own copy of the sidecar. One
         all_gather over the world group's Gloo group gives every rank the same
@@ -806,6 +821,9 @@ class MiniMaxH3AdalnCache(nn.Module):
         is an error.
 
         Every rank must load the same sidecar (compared by its header digest).
+        The online fallback uses the layout SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE
+        selects on every rank; a rank whose cache class was chosen from its own
+        sidecar's format returns a new cache of the agreed class instead.
         """
         from sglang.multimodal_gen import envs
 
@@ -866,7 +884,13 @@ class MiniMaxH3AdalnCache(nn.Module):
             )
         if plan.use_sidecar:
             self.weight_files = None  # sidecar-only from here on
-            return
+            return self
+        if options.entry and device.type != "cuda" and self.weight_files is not None:
+            raise ValueError(
+                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct-entry builds its table "
+                f"on a CUDA device, and the AdaLN table's device is {device} (no CUDA "
+                "device is visible); use ONLINE=checkpoint"
+            )
         if options.direct and tp > 1 and self.weight_files is not None:
             # Agreed alike: tp and ONLINE are the same on every rank.
             raise ValueError(
@@ -894,7 +918,15 @@ class MiniMaxH3AdalnCache(nn.Module):
                 ADALN_EXPORT_HINT[0].upper() + ADALN_EXPORT_HINT[1:],
             )
             self.path = None
-        self._load_online(device)
+        cache = self
+        # Only a cache whose class came from its own sidecar's format can differ
+        # from the agreed layout (the model chooses from ONLINE otherwise).
+        if configured and isinstance(self, MiniMaxH3AdalnEntryCache) != options.entry:
+            arch, arguments = self._arguments
+            agreed = MiniMaxH3AdalnEntryCache if options.entry else MiniMaxH3AdalnCache
+            cache = agreed(arch, **arguments)
+        cache._load_online(device)
+        return cache
 
     def _startup_settings(self, options, limits) -> dict:
         """The settings every rank's collectives depend on; they must agree across ranks."""
@@ -906,19 +938,22 @@ class MiniMaxH3AdalnCache(nn.Module):
             ),
             "AdaLN precision (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32)": self.precision,
             "AdaLN GPU plans x plan width": limits,
-            "AdaLN host tier bytes": self.host_cache_bytes,
+            "AdaLN host tier bytes": self._arguments[1]["host_cache_bytes"],
             "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": options.online.value,
         }
 
     def _probe_sidecar(self, device: torch.device) -> str:
         """Load this rank's sidecar; "" when it loaded, else why not (it is never served)."""
         try:
-            self._load_plan_sidecar(device)
+            self._load_sidecar(device)
         except (
             Exception
         ) as exc:  # missing, mismatched, malformed, corrupt: all reported
             return f"{exc}" if str(exc) else type(exc).__name__
         return ""
+
+    def _load_sidecar(self, device: torch.device) -> None:
+        self._load_plan_sidecar(device)
 
     def _forget_sidecar(self) -> None:
         """Undo what a sidecar load set up, before the online build allocates.
@@ -1233,6 +1268,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         *,
         embed: Callable[[torch.Tensor], torch.Tensor],
         keys: list[tuple[int, ...]] | None = None,
+        step_combos: list[frozenset[int]] | None = None,
         exportable: bool = True,
     ) -> None:
         """Fill every plan this request will look up, in one streaming pass.
@@ -1253,7 +1289,9 @@ class MiniMaxH3AdalnCache(nn.Module):
         """
         exporting = self._export_due(exportable)
         try:
-            wanted = self._build_plans(step_timesteps, embed=embed, keys=keys)
+            wanted = self._build_plans(
+                step_timesteps, embed=embed, keys=keys, step_combos=step_combos
+            )
         except Exception as exc:
             if not exporting:
                 raise
@@ -1266,7 +1304,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             self._maybe_export(wanted)
 
     def _build_plans(
-        self, step_timesteps, *, embed, keys
+        self, step_timesteps, *, embed, keys, step_combos
     ) -> dict[tuple[int, ...], torch.Tensor]:
         """build() up to the export: makes the request's plans present; returns them by key."""
         if keys is None:
@@ -1276,7 +1314,8 @@ class MiniMaxH3AdalnCache(nn.Module):
         wanted: dict[tuple[int, ...], torch.Tensor] = {}
         for key, timesteps in zip(keys, step_timesteps):
             wanted.setdefault(key, timesteps)
-        missing = {k: v for k, v in wanted.items() if k not in self._slots}
+        needs = self._plan_needs(keys, step_combos, wanted)
+        missing = self._missing_plans(wanted, needs)
         group_key = tuple(wanted)
         if not missing:
             # A pure hit is still a use: without the touch, a hot schedule
@@ -1313,8 +1352,12 @@ class MiniMaxH3AdalnCache(nn.Module):
                 return wanted
 
         device = self.plan_lengths.device
-        pending_slots, slots = self._prepare_slots(
-            wanted=wanted, missing=missing, embed=embed, device=device
+        pending_slots, slots, writes = self._prepare_slots(
+            wanted=wanted,
+            missing=missing,
+            embed=embed,
+            device=device,
+            needs=needs,
         )
 
         # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
@@ -1338,6 +1381,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                         tp_rank=tp_rank,
                         device=device,
                         after=after,
+                        writes=writes,
                     )
                     torch.cuda.current_stream(device).wait_event(done)
                     done.synchronize()
@@ -1348,11 +1392,15 @@ class MiniMaxH3AdalnCache(nn.Module):
         except BaseException:
             # The pending slots never became visible (their lengths stayed
             # zero); hand them back so a retry does not leak capacity.
-            self._free_slots.extend(pending_slots.values())
+            self._release(pending_slots, writes)
             raise
 
         self._commit(
-            wanted=wanted, missing=missing, assignments=pending_slots, slots=slots
+            wanted=wanted,
+            missing=missing,
+            assignments=pending_slots,
+            slots=slots,
+            writes=writes,
         )
         if report is not None:
             logger.info(
@@ -1370,11 +1418,14 @@ class MiniMaxH3AdalnCache(nn.Module):
         missing: dict[tuple[int, ...], torch.Tensor],
         embed: Callable[[torch.Tensor], torch.Tensor],
         device: torch.device,
-    ) -> tuple[dict[tuple[int, ...], int], list[tuple[int, int, torch.Tensor]]]:
+        needs: dict[tuple[int, ...], frozenset[int]] | None = None,
+    ) -> tuple[
+        dict[tuple[int, ...], int], list[tuple[int, int, torch.Tensor]], dict | None
+    ]:
         """Reserve hidden slots for the missing plans and embed their timesteps.
 
-        Returns the new slot assignments and (slot, length, input) per plan to
-        project.
+        Returns the new slot assignments, (slot, length, input) per plan to
+        project, and the layout's pending writes (None for the plan slab).
         """
         assignments = self._allocate_slots(wanted=wanted, missing=missing)
         slots = []
@@ -1390,7 +1441,29 @@ class MiniMaxH3AdalnCache(nn.Module):
         except BaseException:
             self._free_slots.extend(assignments.values())
             raise
-        return assignments, slots
+        return assignments, slots, None
+
+    # Layout hooks; the plan slab keeps every type of every plan it holds.
+    def _plan_needs(self, keys, step_combos, wanted):
+        return None
+
+    def _missing_plans(self, wanted, needs):
+        return {k: v for k, v in wanted.items() if k not in self._slots}
+
+    def _release(self, assignments: dict[tuple[int, ...], int], writes) -> None:
+        self._free_slots.extend(assignments.values())
+
+    def _job_maps(self, jobs, writes, device):
+        return [None] * len(jobs)
+
+    def _on_evict(self, slot: int) -> None:
+        pass
+
+    def _store_block(self, layer: int, job, out: torch.Tensor, job_map) -> None:
+        row = 0
+        for slot, length, _ in job:
+            self.block_params[slot, :length, layer] = out[row : row + length]
+            row += length
 
     def _commit(
         self,
@@ -1399,8 +1472,21 @@ class MiniMaxH3AdalnCache(nn.Module):
         missing: dict[tuple[int, ...], torch.Tensor],
         assignments: dict[tuple[int, ...], int],
         slots: list[tuple[int, int, torch.Tensor]],
+        writes=None,
+        publication=None,
     ) -> None:
-        """Make freshly projected plans visible (lengths last) and back them up."""
+        """Make freshly projected plans visible (lengths last) and back them up.
+
+        Whatever publishing allocates comes first (or was prepared by the
+        caller); if that fails nothing is visible yet, and the reservations go
+        back.
+        """
+        if publication is None:
+            try:
+                publication = self._prepare_publication(writes)
+            except BaseException:
+                self._release(assignments, writes)
+                raise
         for slot, length, _ in slots:
             self.plan_lengths[slot] = length
         # Commit host metadata only after every layer has been written. If a
@@ -1425,6 +1511,14 @@ class MiniMaxH3AdalnCache(nn.Module):
                 block_params=self.block_params,
                 final_params=self.final_params,
             )
+        self._publish(publication)
+
+    # Layout hooks around _commit; the plan slab publishes through its lengths.
+    def _prepare_publication(self, writes):
+        return None
+
+    def _publish(self, publication) -> None:
+        pass
 
     @staticmethod
     def _describe_build(report: dict) -> str:
@@ -1444,6 +1538,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         tp_rank: int,
         device: torch.device,
         after: torch.cuda.Event | None,
+        writes=None,
     ) -> tuple[torch.cuda.Event, dict]:
         """_project_plans_from_checkpoint as a two-stage pipeline.
 
@@ -1527,6 +1622,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             jobs = _gemm_jobs(slots, batched=batched)
             with torch.cuda.stream(compute):
                 plain_inputs = [job[0][2] for job in plain]
+                plain_maps = self._job_maps(plain, writes, device)
                 if any(len(job) > 1 for job in jobs):
                     inputs = [
                         torch.cat([entry[2] for entry in job])
@@ -1534,8 +1630,9 @@ class MiniMaxH3AdalnCache(nn.Module):
                         else job[0][2]
                         for job in jobs
                     ]
+                    maps = self._job_maps(jobs, writes, device)
                 else:
-                    jobs, inputs = plain, plain_inputs
+                    jobs, inputs, maps = plain, plain_inputs, plain_maps
 
             consumed: list[torch.cuda.Event | None] = [None, None]
 
@@ -1563,7 +1660,13 @@ class MiniMaxH3AdalnCache(nn.Module):
                     bias = typed(biases[buffer], bias_extent)
                     if layer is None:
                         self._project_layer(
-                            layer, plain, plain_inputs, weight, bias, tp_size
+                            layer,
+                            plain,
+                            plain_inputs,
+                            weight,
+                            bias,
+                            tp_size,
+                            plain_maps,
                         )
                     else:
                         if not checked and jobs is not plain:
@@ -1572,8 +1675,10 @@ class MiniMaxH3AdalnCache(nn.Module):
                                 jobs, inputs, weight, bias, tp_size
                             ):
                                 batched = False
-                                jobs, inputs = plain, plain_inputs
-                        self._project_layer(layer, jobs, inputs, weight, bias, tp_size)
+                                jobs, inputs, maps = plain, plain_inputs, plain_maps
+                        self._project_layer(
+                            layer, jobs, inputs, weight, bias, tp_size, maps
+                        )
                     event = torch.cuda.Event()
                     event.record(compute)
                     consumed[buffer] = event
@@ -1618,15 +1723,18 @@ class MiniMaxH3AdalnCache(nn.Module):
         weight: torch.Tensor,
         bias: torch.Tensor,
         tp_size: int,
+        maps=None,
     ) -> None:
-        for job, adaln_input in zip(jobs, inputs):
+        if maps is None:
+            maps = [None] * len(jobs)
+        for job, adaln_input, job_map in zip(jobs, inputs, maps):
             out = self._project(adaln_input, weight, bias, tp_size)
+            if layer is not None:
+                self._store_block(layer, job, out, job_map)
+                continue
             row = 0
             for slot, length, _ in job:
-                if layer is None:
-                    self.final_params[slot, :length] = out[row : row + length]
-                else:
-                    self.block_params[slot, :length, layer] = out[row : row + length]
+                self.final_params[slot, :length] = out[row : row + length]
                 row += length
 
     def _check_batched(
@@ -1671,6 +1779,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         *,
         embed: Callable[[torch.Tensor], torch.Tensor],
         keys: list[tuple[int, ...]] | None = None,
+        step_combos: list[frozenset[int]] | None = None,
     ) -> bool:
         """Begin building a request's plans in the background; build() joins it.
 
@@ -1693,7 +1802,8 @@ class MiniMaxH3AdalnCache(nn.Module):
         wanted: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
         for key, timesteps in zip(keys, step_timesteps):
             wanted.setdefault(key, timesteps)
-        missing = {k: v for k, v in wanted.items() if k not in self._slots}
+        needs = self._plan_needs(keys, step_combos, wanted)
+        missing = self._missing_plans(wanted, needs)
         startable = (
             bool(missing)
             and len(wanted) <= self.max_plans
@@ -1703,13 +1813,19 @@ class MiniMaxH3AdalnCache(nn.Module):
         if not startable:
             return False
         device = self.plan_lengths.device
-        assignments, slots = self._prepare_slots(
-            wanted=wanted, missing=missing, embed=embed, device=device
+        assignments, slots, writes = self._prepare_slots(
+            wanted=wanted,
+            missing=missing,
+            embed=embed,
+            device=device,
+            needs=needs,
         )
         try:
-            pending = self._start_pending(wanted, missing, assignments, slots, device)
+            pending = self._start_pending(
+                wanted, missing, assignments, slots, writes, device
+            )
         except BaseException:
-            self._free_slots.extend(assignments.values())
+            self._release(assignments, writes)
             raise
         self._pending = pending
         logger.info(
@@ -1719,7 +1835,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         return True
 
     def _start_pending(
-        self, wanted, missing, assignments, slots, device
+        self, wanted, missing, assignments, slots, writes, device
     ) -> _PendingBuild:
         """The background build of start_build's reserved slots, started."""
         after = torch.cuda.Event()
@@ -1731,6 +1847,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             slots=slots,
             numerics=_numerics_state(),
             started=time.perf_counter(),
+            writes=writes,
         )
 
         def run() -> None:
@@ -1743,6 +1860,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                     tp_rank=0,
                     device=device,
                     after=after,
+                    writes=writes,
                 )
                 pending.done.synchronize()
                 pending.report["build_s"] = time.perf_counter() - pending.started
@@ -1763,7 +1881,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         pending.thread.join()
         if pending.done is not None:
             pending.done.synchronize()
-        self._free_slots.extend(pending.assignments.values())
+        self._release(pending.assignments, pending.writes)
 
     def _finish_pending(self) -> None:
         pending, self._pending = self._pending, None
@@ -1776,9 +1894,15 @@ class MiniMaxH3AdalnCache(nn.Module):
             pending.error = RuntimeError(
                 "GEMM numerics switches changed between request start and denoising"
             )
+        publication = None
+        if pending.error is None:
+            try:
+                publication = self._prepare_publication(pending.writes)
+            except Exception as exc:  # dropped below, like a failed build
+                pending.error = exc
         if pending.error is not None:
             # Lengths never flipped, so the slots stayed invisible.
-            self._free_slots.extend(pending.assignments.values())
+            self._release(pending.assignments, pending.writes)
             logger.warning(
                 "MiniMax H3 AdaLN prefetch dropped (%s); building at denoise start",
                 pending.error,
@@ -1790,6 +1914,8 @@ class MiniMaxH3AdalnCache(nn.Module):
             missing=pending.missing,
             assignments=pending.assignments,
             slots=pending.slots,
+            writes=pending.writes,
+            publication=publication,
         )
         logger.info(
             "MiniMax H3 AdaLN prefetch: %d plan(s) built in %.2f s from request start; "
@@ -1917,6 +2043,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                 # Zero the length first: the slot must be invisible to lookup
                 # and resolve_slots before its contents are overwritten.
                 self.plan_lengths[slot] = 0
+                self._on_evict(slot)
                 self._free_slots.append(slot)
         return {key: self._free_slots.pop() for key in missing}
 
@@ -1974,6 +2101,8 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._slots.clear()
         self._free_slots = list(range(self.max_plans))
         self.plan_lengths.zero_()
+        for slot in range(self.max_plans):
+            self._on_evict(slot)
 
     def _project_plans_from_checkpoint(
         self,
@@ -2010,8 +2139,11 @@ class MiniMaxH3AdalnCache(nn.Module):
                 weight = read_shard(f"{prefix}.weight", self.block_width)
                 bias = read_shard(f"{prefix}.bias", self.block_width)
                 for slot, length, adaln_input in slots:
-                    self.block_params[slot, :length, layer] = project(
-                        adaln_input, weight, bias
+                    self._store_block(
+                        layer,
+                        [(slot, length, adaln_input)],
+                        project(adaln_input, weight, bias),
+                        None,
                     )
                 del weight, bias
             prefix = "final_layer.adaln_proj.linear"
@@ -2091,3 +2223,662 @@ class MiniMaxH3AdalnCache(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         params = self.final_params[cache_plan_index, :num_timesteps]
         return tuple(params.reshape(-1, 2, self.hidden_size).unbind(dim=1))
+
+
+# -- entry layout --------------------------------------------------------------------------------------
+
+_ENTRY_FORMAT_VERSION = "3"
+_TYPES = MINIMAX_H3_ADALN_MODALITY_NUM
+
+
+def adaln_sidecar_format(path: str) -> str | None:
+    """format_version of an AdaLN sidecar, read from its header only."""
+    _, metadata = read_safetensors_header(path)
+    return metadata.get("format_version")
+
+
+def _all_combos(length: int) -> frozenset[int]:
+    """Every (timestep, token type) of a plan as a combined index j * 3 + type."""
+    return frozenset(range(length * _TYPES))
+
+
+class MiniMaxH3AdalnEntryCache(MiniMaxH3AdalnCache):
+    """The AdaLN table stored per entry rather than per plan.
+
+    An entry is one (plan, timestep, token type): every layer's six H-wide
+    vectors (50 x 6 x 5376 bf16, ~3.1 MiB). The tokens of a request carry
+    only some (timestep, token type) pairs -- for t2va 3 of the 6 a
+    two-timestep plan could hold: the video timestep for visual and text
+    tokens, the audio timestep for audio tokens -- and only those are kept on
+    the device. ``plan_entry_rows[slot, timestep, type]`` names each entry's
+    row, or a zero row when absent, so begin_step still hands the blocks
+    [timesteps x 3] rows addressed by the unchanged combined index. Every pair
+    a request's tokens address is made present before denoising.
+
+    The values are the same GEMM outputs the plan slab holds, sliced.
+    Sidecar format 3 keeps the full table type-major, one 4 KiB-aligned run
+    per entry, so a load reads only the entries in use.
+    """
+
+    _FORMAT_VERSION = _ENTRY_FORMAT_VERSION
+
+    def __init__(self, arch: MiniMaxH3DiTArchConfig, **kwargs) -> None:
+        super().__init__(arch, **kwargs)
+        if self.host_cache_bytes:
+            logger.info(
+                "MiniMax H3 AdaLN entry layout: host tier disabled (entries live on the device only)"
+            )
+            self.host_cache_bytes = 0
+        self.entry_width = 6 * self.hidden_size
+        self._entry_rows: dict[int, dict[tuple[int, int], int]] = {}
+        self._free_entries: list[int] = []
+        self._dummy_entry = 0
+        # The (timestep, type) pairs the last request's tokens use, for export metadata.
+        self._request_combos: dict[tuple[int, ...], frozenset[int]] | None = None
+        # (extent, plans, width, digests) of a format-3 sidecar, for reads on demand.
+        self._sidecar_entries: tuple | None = None
+
+    # -- storage ---------------------------------------------------------------------------------
+
+    def _entry_capacity(self, plans: int, width: int) -> int:
+        from sglang.multimodal_gen import envs
+
+        if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT:
+            return plans * width * _TYPES  # an export keeps every type of every plan
+        # Each timestep is carried by one token type; the video timestep also by text.
+        return plans * (width + 1)
+
+    def _allocate_entries(
+        self, device: torch.device, *, plans: int, width: int, capacity: int
+    ) -> None:
+        """Fixed tables, written in place only (breakable CUDA graph keys on pointers)."""
+
+        def buffer(name: str, tensor: torch.Tensor) -> None:
+            self.register_buffer(name, tensor, persistent=False)
+
+        buffer(
+            "plan_timesteps",
+            torch.zeros((plans, width), dtype=_FP32_DTYPE, device=device),
+        )
+        buffer("plan_lengths", torch.zeros((plans,), dtype=torch.int64, device=device))
+        buffer(
+            "final_params",
+            torch.zeros(
+                (plans, width, self.final_width), dtype=_BF16_DTYPE, device=device
+            ),
+        )
+        buffer(
+            "entry_params",
+            torch.zeros(
+                (capacity + 1, self.num_layers, self.entry_width),
+                dtype=_BF16_DTYPE,
+                device=device,
+            ),
+        )
+        self._dummy_entry = capacity  # the zero row absent entries point at
+        buffer(
+            "plan_entry_rows",
+            torch.full(
+                (plans, width, _TYPES), capacity, dtype=torch.int64, device=device
+            ),
+        )
+        self._entry_rows = {}
+        self._free_entries = list(range(capacity - 1, -1, -1))
+        entry_mib = self.num_layers * self.entry_width * 2 / 2**20
+        logger.info(
+            "MiniMax H3 AdaLN entry table: %d entries x %.2f MiB = %.2f GiB "
+            "(%d plans x %d timesteps)",
+            capacity,
+            entry_mib,
+            capacity * entry_mib / 1024,
+            plans,
+            width,
+        )
+
+    def _allocate(self, device: torch.device) -> None:
+        self._allocate_entries(
+            device,
+            plans=self.max_plans,
+            width=self.max_plan_width,
+            capacity=self._entry_capacity(self.max_plans, self.max_plan_width),
+        )
+
+    def _load_sidecar(self, device: torch.device) -> None:
+        if device.type != "cuda":
+            raise ValueError(
+                "a format-3 sidecar is read with direct I/O onto a CUDA device, and "
+                f"the AdaLN table's device is {device}"
+            )
+        self._load_entry_sidecar(device)
+
+    def _direct_build(self, device: torch.device) -> bool:
+        return device.type == "cuda"  # entries are always built through direct I/O
+
+    def _forget_sidecar(self) -> None:
+        super()._forget_sidecar()
+        self._entry_rows.clear()
+        self._free_entries = []
+        self._sidecar_entries = None
+
+    # -- which entries a request needs -----------------------------------------------------------
+
+    def _plan_needs(self, keys, step_combos, wanted):
+        from sglang.multimodal_gen import envs
+
+        export = bool(envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT)
+        needs: dict[tuple[int, ...], set[int]] = {}
+        used: dict[tuple[int, ...], set[int]] = {}
+        for index, key in enumerate(keys):
+            full = _all_combos(wanted[key].numel())
+            if step_combos is None:
+                combos = full
+            else:
+                combos = frozenset(c for c in step_combos[index] if c in full)
+                used.setdefault(key, set()).update(combos)
+            needs.setdefault(key, set()).update(full if export else combos)
+        if used:
+            self._request_combos = {
+                key: frozenset(value) for key, value in used.items()
+            }
+        return {key: frozenset(value) for key, value in needs.items()}
+
+    def _stored(self, slot: int) -> set[int]:
+        return {j * _TYPES + kind for (j, kind) in self._entry_rows.get(slot, {})}
+
+    def _missing_plans(self, wanted, needs):
+        missing = {}
+        for key, timesteps in wanted.items():
+            slot = self._slots.get(key)
+            if slot is None or not needs[key] <= self._stored(slot):
+                missing[key] = timesteps
+        return missing
+
+    def _take_entries(self, slot: int, combos, writes: dict) -> None:
+        for combo in sorted(combos):
+            if not self._free_entries:
+                raise ValueError(
+                    "MiniMax H3 AdaLN entry table is full: it holds "
+                    f"{self.entry_params.shape[0] - 1} (timestep, token type) entries "
+                    "(plans x (plan width + 1)), and this request needs pairs it has no "
+                    "room for next to those earlier requests left. The entry layout "
+                    "(SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct-entry) serves a "
+                    "fixed recipe: every plan keeps which timestep goes to video and "
+                    "which to audio. A request that changes flow_shift or "
+                    "audio_flow_shift so that the same timesteps swap modalities needs "
+                    "the plan layout (ONLINE=direct), or a sidecar exported with its "
+                    "schedule"
+                )
+            writes.setdefault(slot, []).append(
+                (combo // _TYPES, combo % _TYPES, self._free_entries.pop())
+            )
+
+    def _prepare_slots(self, *, wanted, missing, embed, device, needs=None):
+        new = {key: value for key, value in missing.items() if key not in self._slots}
+        assignments = self._allocate_slots(wanted=wanted, missing=new)
+        writes: dict[int, list[tuple[int, int, int]]] = {}
+        slots = []
+        try:
+            for key, timesteps in missing.items():
+                slot = assignments[key] if key in assignments else self._slots[key]
+                stored = set() if key in assignments else self._stored(slot)
+                self._take_entries(slot, needs[key] - stored, writes)
+                adaln_input = embed(timesteps.to(device))
+                if self.precision == "fp32":
+                    adaln_input = adaln_input.float()
+                slots.append((slot, timesteps.numel(), adaln_input))
+                self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
+        except BaseException:
+            self._release(assignments, writes)
+            raise
+        return assignments, slots, writes
+
+    def _release(self, assignments, writes) -> None:
+        super()._release(assignments, writes)
+        for entries in (writes or {}).values():
+            self._free_entries.extend(row for _, _, row in entries)
+
+    def _on_evict(self, slot: int) -> None:
+        rows = self._entry_rows.pop(slot, None)
+        if rows:
+            self._free_entries.extend(rows.values())
+        if "plan_entry_rows" in self._buffers:
+            self.plan_entry_rows[slot].fill_(self._dummy_entry)
+
+    def _prepare_publication(self, writes):
+        """The index tensors that point the plans at new entries, allocated before any is published."""
+        flat = [
+            (slot, j, kind, row)
+            for slot, entries in (writes or {}).items()
+            for j, kind, row in entries
+        ]
+        if not flat:
+            return None
+        device = self.plan_entry_rows.device
+        columns = tuple(
+            torch.tensor(column, dtype=torch.int64, device=device)
+            for column in zip(*flat)
+        )
+        return flat, columns
+
+    def _publish(self, publication) -> None:
+        """Point the plans at their new entries (after the entries are written)."""
+        if publication is None:
+            return
+        flat, (slot_t, j_t, kind_t, row_t) = publication
+        self.plan_entry_rows[slot_t, j_t, kind_t] = row_t
+        for slot, j, kind, row in flat:
+            self._entry_rows.setdefault(slot, {})[(j, kind)] = row
+
+    # -- projection output -> entries ------------------------------------------------------------
+
+    def _job_maps(self, jobs, writes, device):
+        maps = []
+        for job in jobs:
+            src: list[int] = []
+            dst: list[int] = []
+            row = 0
+            for slot, length, _ in job:
+                for j, kind, entry in (writes or {}).get(slot, ()):
+                    src.append((row + j) * _TYPES + kind)
+                    dst.append(entry)
+                row += length
+            maps.append(
+                (
+                    torch.tensor(src, dtype=torch.int64, device=device),
+                    torch.tensor(dst, dtype=torch.int64, device=device),
+                )
+                if dst
+                else None
+            )
+        return maps
+
+    def _store_block(self, layer: int, job, out: torch.Tensor, job_map) -> None:
+        if job_map is None:
+            return
+        src, dst = job_map
+        # out is [rows, 3 x 6H]: row r's type k is flat row r * 3 + k. Indexed
+        # writes do not cast, so round to the table dtype as a slice copy would.
+        rows = out.reshape(-1, self.entry_width).index_select(0, src)
+        self.entry_params[dst, layer] = rows.to(self.entry_params.dtype)
+
+    # -- lookup ----------------------------------------------------------------------------------
+
+    def block_all(
+        self,
+        *,
+        cache_plan_index: torch.Tensor,
+        num_timesteps: int,
+    ) -> tuple[tuple[torch.Tensor, ...], ...]:
+        """Every block's AdaLN tuple: the plan's entries gathered layer-major.
+
+        Rows follow the combined index j * 3 + type exactly as in the plan
+        slab; pairs the request does not use read the zero row.
+        """
+        rows = self.plan_entry_rows[cache_plan_index, :num_timesteps].reshape(-1)
+        gathered = self.entry_params.index_select(0, rows)
+        stacked = gathered.transpose(0, 1).reshape(
+            self.num_layers, -1, 6, self.hidden_size
+        )
+        return tuple(tuple(layer.unbind(dim=1)) for layer in stacked)
+
+    # -- format-3 sidecar ------------------------------------------------------------------------
+
+    def _entry_extent(self, index: int) -> TensorExtent:
+        """Entry `index` ((type x plans + plan) x width + timestep) of the format-3 sidecar."""
+        entry = self._sidecar_entries[0]
+        row_bytes = self.num_layers * self.entry_width * 2
+        return TensorExtent(
+            entry.path,
+            _BF16_DTYPE,
+            (row_bytes // 2,),
+            entry.offset + index * entry.shape[3] * 2,
+            row_bytes,
+        )
+
+    def _read_entries(self, reader: StagedDirectReader, writes: dict) -> None:
+        _, plans, width, digests = self._sidecar_entries
+        for slot, entries in writes.items():
+            for j, kind, row in entries:
+                index = (kind * plans + slot) * width + j
+                expected = digests[index] if digests else None
+                digest = hashlib.sha256() if expected else None
+                reader.read_into(
+                    self._entry_extent(index),
+                    self.entry_params[row].reshape(-1).view(torch.uint8),
+                    digest=digest,
+                )
+                if digest is not None and digest.hexdigest() != expected:
+                    raise _SidecarIntegrityError(
+                        f"MiniMax H3 AdaLN cache entry (type {kind}, plan {slot}, "
+                        f"timestep {j}) fails its sha256"
+                    )
+
+    def _entry_metadata(
+        self,
+        metadata: dict[str, str],
+        plan_lengths: torch.Tensor,
+        width: int,
+        verify: bool,
+    ) -> tuple[list[list[int]] | None, list[str] | None]:
+        """used_combos and entry_sha256 of a format-3 sidecar, checked against its tensors.
+
+        Either one comes from the exporting run's metadata; a list of the wrong
+        length or with out-of-range entries means a truncated, edited or
+        foreign file, which must not be indexed (and is not served).
+        """
+        plans = int(plan_lengths.shape[0])
+
+        def parse(name: str):
+            try:
+                return json.loads(metadata[name])
+            except ValueError as exc:
+                raise ValueError(f"metadata {name} is not valid JSON ({exc})") from exc
+
+        used = None
+        if "used_combos" in metadata:
+            used = parse("used_combos")
+            if not isinstance(used, list) or len(used) != plans:
+                found = (
+                    f"{len(used)} lists"
+                    if isinstance(used, list)
+                    else type(used).__name__
+                )
+                raise ValueError(
+                    f"metadata used_combos should hold one list per plan ({plans}), "
+                    f"found {found}"
+                )
+            for p, combos in enumerate(used):
+                limit = int(plan_lengths[p]) * _TYPES
+                if not isinstance(combos, list) or not all(
+                    isinstance(c, int) and 0 <= c < limit for c in combos
+                ):
+                    raise ValueError(
+                        f"metadata used_combos[{p}] should list (timestep x 3 + token "
+                        f"type) indices below {limit}, found {str(combos)[:80]}"
+                    )
+        digests = None
+        if verify and "entry_sha256" not in metadata:
+            raise ValueError(
+                "metadata entry_sha256 is missing: format-3 sidecars record a sha256 "
+                "per entry, so this one cannot be verified (re-export it, or set "
+                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY=0 to serve it unchecked)"
+            )
+        if verify:
+            digests = parse("entry_sha256")
+            count = _TYPES * plans * width
+            if (
+                not isinstance(digests, list)
+                or len(digests) != count
+                or not all(isinstance(d, str) and len(d) == 64 for d in digests)
+            ):
+                found = (
+                    f"{len(digests)} items"
+                    if isinstance(digests, list)
+                    else type(digests).__name__
+                )
+                raise ValueError(
+                    f"metadata entry_sha256 should hold {count} sha256 hex digests "
+                    f"(3 token types x {plans} plans x width {width}), found {found}"
+                )
+        return used, digests
+
+    def _load_entry_sidecar(self, device: torch.device) -> None:
+        from sglang.multimodal_gen import envs
+
+        if not os.path.isfile(self.path):
+            raise ValueError(f"MiniMax H3 AdaLN cache does not exist: {self.path}")
+        extents, metadata = read_safetensors_header(self.path)
+        self._check_sidecar_metadata(metadata)
+        for name in ("entry_params", "final_params", "plan_timesteps", "plan_lengths"):
+            if name not in extents:
+                raise ValueError(f"MiniMax H3 AdaLN cache lacks {name}")
+        plan_timesteps = read_small_tensor(extents["plan_timesteps"])
+        plan_lengths = read_small_tensor(extents["plan_lengths"])
+        if (
+            plan_timesteps.dtype != _FP32_DTYPE
+            or plan_timesteps.ndim != 2
+            or plan_lengths.dtype != torch.int64
+            or plan_lengths.shape != (plan_timesteps.shape[0],)
+            or (plan_lengths < 1).any()
+            or (plan_lengths > plan_timesteps.shape[1]).any()
+        ):
+            raise ValueError("MiniMax H3 AdaLN cache has invalid timestep plans")
+        plans, width = plan_timesteps.shape
+        entry = extents["entry_params"]
+        if (
+            entry.dtype != _BF16_DTYPE
+            or len(entry.shape) != 4
+            or entry.shape[:3] != (_TYPES, plans, width)
+            or entry.shape[3] < self.num_layers * self.entry_width
+        ):
+            raise ValueError("MiniMax H3 AdaLN cache has invalid entry_params")
+        final = extents["final_params"]
+        if final.dtype != _BF16_DTYPE or final.shape != (
+            plans,
+            width,
+            self.final_width,
+        ):
+            raise ValueError("MiniMax H3 AdaLN cache has invalid final_params")
+        verify = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY
+        if verify:
+            self._verify_sidecar_tensor(metadata, "plan_timesteps", plan_timesteps)
+            self._verify_sidecar_tensor(metadata, "plan_lengths", plan_lengths)
+        used, digests = self._entry_metadata(metadata, plan_lengths, width, verify)
+        needed = {
+            p: frozenset(used[p]) if used else _all_combos(int(plan_lengths[p]))
+            for p in range(plans)
+        }
+        self.max_plans, self.max_plan_width = plans, width
+        capacity = max(plans * (width + 1), sum(len(v) for v in needed.values()))
+        self._allocate_entries(device, plans=plans, width=width, capacity=capacity)
+        self.plan_timesteps.copy_(plan_timesteps.to(device))
+        self.plan_lengths.copy_(plan_lengths.to(device))
+        self._free_slots = []  # a sidecar's plans never move
+        for p in range(plans):
+            self._slots[_plan_key(plan_timesteps[p, : int(plan_lengths[p])])] = p
+        self._sidecar_entries = (entry, plans, width, digests)
+        writes: dict[int, list[tuple[int, int, int]]] = {}
+        for p in range(plans):
+            self._take_entries(p, needed[p], writes)
+        scratch = (
+            torch.empty(
+                self.num_layers * self.entry_width * 2, dtype=torch.uint8, device=device
+            )
+            if digests
+            else None
+        )
+        reader = StagedDirectReader(chunk_bytes=self._staging_bytes(), device=device)
+        # The copy stream writes the tables the current stream just zeroed.
+        reader.stream.wait_stream(torch.cuda.current_stream(device))
+        unread = 0
+        try:
+            expected = metadata.get("sha256.final_params") if verify else None
+            digest = hashlib.sha256() if expected else None
+            reader.read_into(
+                final, self.final_params.reshape(-1).view(torch.uint8), digest=digest
+            )
+            if digest is not None and digest.hexdigest() != expected:
+                raise _SidecarIntegrityError(
+                    "MiniMax H3 AdaLN cache final_params fails its sha256"
+                )
+            self._read_entries(reader, writes)
+            if digests:
+                # The entries left out are checked now too: one read on demand
+                # later must not fail on a single rank in the middle of a request.
+                unread = self._verify_unread_entries(
+                    reader, needed, plan_lengths, scratch
+                )
+            torch.cuda.current_stream(device).wait_event(reader.record())
+            logger.info(
+                "MiniMax H3 AdaLN sidecar %s (format 3): %d of %d entries; %s through "
+                "%.0f MiB pinned staging; sha256 %s",
+                self.path,
+                sum(len(v) for v in writes.values()),
+                int(plan_lengths.sum()) * _TYPES,
+                reader.stats.describe(),
+                reader.pinned_bytes / 2**20,
+                f"checked for every entry ({unread} read only to check)"
+                if digests
+                else "not recorded",
+            )
+        finally:
+            reader.release()
+        self._publish(self._prepare_publication(writes))
+
+    def _verify_unread_entries(self, reader, needed, plan_lengths, scratch) -> int:
+        """Check every entry the load did not keep against its sha256; returns how many."""
+        _, plans, width, digests = self._sidecar_entries
+        count = 0
+        for kind in range(_TYPES):
+            for p in range(plans):
+                for j in range(int(plan_lengths[p])):
+                    if j * _TYPES + kind in needed[p]:
+                        continue
+                    index = (kind * plans + p) * width + j
+                    digest = hashlib.sha256()
+                    reader.read_into(self._entry_extent(index), scratch, digest=digest)
+                    if digest.hexdigest() != digests[index]:
+                        raise _SidecarIntegrityError(
+                            f"MiniMax H3 AdaLN cache entry (type {kind}, plan {p}, "
+                            f"timestep {j}) fails its sha256"
+                        )
+                    count += 1
+        return count
+
+    def ensure_entries(
+        self,
+        step_timesteps: list[torch.Tensor],
+        *,
+        step_combos: list[frozenset[int]] | None = None,
+        keys: list[tuple[int, ...]] | None = None,
+    ) -> None:
+        """Read any entry a request needs that the sidecar load left out."""
+        if self._sidecar_entries is None:
+            return
+        if keys is None:
+            keys = [_plan_key(timesteps) for timesteps in step_timesteps]
+        wanted: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
+        for key, timesteps in zip(keys, step_timesteps):
+            wanted.setdefault(key, timesteps)
+        needs = self._plan_needs(keys, step_combos, wanted)
+        # Reject an uncovered plan before reserving anything for the others.
+        if any(key not in self._slots for key in wanted):
+            raise ValueError(_UNCOVERED)
+        writes: dict[int, list[tuple[int, int, int]]] = {}
+        try:
+            for key in wanted:
+                slot = self._slots[key]
+                self._take_entries(slot, needs[key] - self._stored(slot), writes)
+        except BaseException:
+            self._release({}, writes)
+            raise
+        if not writes:
+            return
+        device = self.plan_lengths.device
+        reader = None
+        try:
+            publication = self._prepare_publication(writes)
+            reader = StagedDirectReader(
+                chunk_bytes=self._staging_bytes(), device=device
+            )
+            reader.stream.wait_stream(torch.cuda.current_stream(device))
+            self._read_entries(reader, writes)
+            torch.cuda.current_stream(device).wait_event(reader.record())
+        except BaseException:
+            if reader is not None:
+                _drain(reader.stream)  # no read lands in a row handed back below
+            self._release({}, writes)
+            raise
+        finally:
+            if reader is not None:
+                reader.release()
+        self._publish(publication)
+        logger.warning(
+            "MiniMax H3 AdaLN: read %d more entries from %s on the request path "
+            "(the sidecar's recorded pairs did not cover this request)",
+            sum(len(v) for v in writes.values()),
+            self.path,
+        )
+
+    def _export(self, path: str, wanted: dict[tuple[int, ...], torch.Tensor]) -> None:
+        keys = list(wanted)
+        lengths = [wanted[key].numel() for key in keys]
+        width = max(lengths)
+        plans = len(keys)
+        row_elements = self.num_layers * self.entry_width
+        stride = (
+            -(-row_elements * 2 // 4096) * 4096 // 2
+        )  # each entry run 4 KiB aligned
+        device = self.plan_lengths.device
+        order: list[int] = []
+        for kind in range(_TYPES):
+            for p, key in enumerate(keys):
+                mapping = self._entry_rows.get(self._slots[key], {})
+                for j in range(width):
+                    if j >= lengths[p]:
+                        order.append(self._dummy_entry)
+                        continue
+                    row = mapping.get((j, kind))
+                    if row is None:
+                        raise ValueError(
+                            "MiniMax H3 AdaLN export needs every token type of every plan"
+                        )
+                    order.append(row)
+        rows = self.entry_params.index_select(
+            0, torch.tensor(order, dtype=torch.int64, device=device)
+        ).cpu()
+        entries = torch.zeros((_TYPES, plans, width, stride), dtype=_BF16_DTYPE)
+        entries.view(-1, stride)[:, :row_elements] = rows.reshape(-1, row_elements)
+        digests = [
+            hashlib.sha256(
+                memoryview(rows[i].reshape(-1).view(torch.uint8).numpy())
+            ).hexdigest()
+            for i in range(len(order))
+        ]
+        slot_index = torch.tensor(
+            [self._slots[key] for key in keys], dtype=torch.int64, device=device
+        )
+        final = self.final_params.index_select(0, slot_index)[:, :width].cpu()
+        timesteps = self.plan_timesteps.index_select(0, slot_index)[:, :width].cpu()
+        for p, length in enumerate(lengths):
+            final[p, length:] = 0
+            timesteps[p, length:] = 0
+        combos = self._request_combos or {}
+        used = [
+            sorted(combos.get(key, _all_combos(lengths[p])))
+            for p, key in enumerate(keys)
+        ]
+        began = time.perf_counter()
+        write_aligned_safetensors(
+            path,
+            [
+                ("entry_params", entries),
+                ("final_params", final),
+                ("plan_timesteps", timesteps),
+                ("plan_lengths", torch.tensor(lengths, dtype=torch.int64)),
+            ],
+            {
+                "format_version": _ENTRY_FORMAT_VERSION,
+                "model_variant": str(self.model_variant or ""),
+                "producer": "sglang MiniMax-H3 online AdaLN build (entry layout)",
+                "precision": self.precision,
+                "tp_size": str(get_tp_world_size()),
+                "source_sha256": self._source_digest
+                or _adaln_source_digest(self.weight_files),
+                "num_plans": str(plans),
+                "plan_width": str(width),
+                "entry_row_elements": str(row_elements),
+                "used_combos": json.dumps(used),
+                "entry_sha256": json.dumps(digests),
+            },
+        )
+        logger.info(
+            "MiniMax H3 AdaLN export (format 3): %d plan(s) x %d timestep(s) x %d types, "
+            "%.2f GiB, to %s in %.1f s",
+            plans,
+            width,
+            _TYPES,
+            entries.numel() * 2 / 2**30,
+            path,
+            time.perf_counter() - began,
+        )

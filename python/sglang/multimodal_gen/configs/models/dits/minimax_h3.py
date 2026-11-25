@@ -17,6 +17,7 @@ class MiniMaxH3AdalnOnline(str, Enum):
 
     CHECKPOINT = "checkpoint"
     DIRECT = "direct"
+    DIRECT_ENTRY = "direct-entry"
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,10 @@ class MiniMaxH3AdalnOptions:
     def direct(self) -> bool:
         """O_DIRECT reads, layer pipeline, batched GEMM and request-start prefetch."""
         return self.online is not MiniMaxH3AdalnOnline.CHECKPOINT
+
+    @property
+    def entry(self) -> bool:
+        return self.online is MiniMaxH3AdalnOnline.DIRECT_ENTRY
 
 
 def _adaln_choice(name: str, kind: type[Enum], default: Enum) -> Enum:

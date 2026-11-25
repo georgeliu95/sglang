@@ -343,6 +343,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   projected in one GEMM where cuBLAS gives the per-plan bits (checked on
     #   every build); plain text-to-video-audio requests start the build when
     #   they arrive. No page cache is left behind. The table per plan.
+    # direct-entry: direct, with the table per (plan, timestep, token type)
+    #   entry: only the pairs a request's tokens use stay on the device (t2va: 3
+    #   of 6 per plan). An export run writes a format-3 sidecar.
     # Default checkpoint.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": _lazy_str(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE"

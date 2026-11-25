@@ -91,8 +91,7 @@ def _online(tmp_path: Path, *, max_plans: int = 16, variant: str | None = None):
         max_plans=max_plans,
         max_plan_width=2,
     )
-    cache.load(torch.device("cuda"))
-    return cache
+    return cache.load(torch.device("cuda"))
 
 
 def _slabs(cache, plans):
@@ -288,6 +287,161 @@ def test_h3_shape_batched_gemm_is_bit_identical_to_per_plan():
         assert torch.equal(batched[row : row + 2], single), f"plan at row {row} differs"
 
 
+# -- entry layout ----------------------------------------------------------------------------------
+
+
+def _t2va_combos(plans):
+    """slot x 3 + type: visual/text on the smaller (video) timestep, audio on the other."""
+    combos = []
+    for plan in plans:
+        audio_slot = plan.numel() - 1
+        combos.append(frozenset({0, 1, audio_slot * 3 + 2}))
+    return combos
+
+
+def _entry_online(tmp_path: Path, *, max_plans: int = 16, variant: str | None = None):
+    _runtime()
+    weights = tmp_path / "model.safetensors"
+    if not weights.exists():
+        _write_weights(weights)
+    cache = adaln_cache.MiniMaxH3AdalnEntryCache(
+        _ARCH,
+        weight_files=[str(weights)],
+        model_variant=variant,
+        max_plans=max_plans,
+        max_plan_width=2,
+    )
+    return cache.load(torch.device("cuda"))
+
+
+def _blocks(cache, plans):
+    slots = cache.resolve_slots(plans).tolist()
+    return [
+        cache.block_all(
+            cache_plan_index=torch.tensor(slot, device="cuda"), num_timesteps=p.numel()
+        )
+        for slot, p in zip(slots, plans)
+    ]
+
+
+def _same_on(entry_blocks, reference_blocks, combos) -> bool:
+    for step_entry, step_ref, used in zip(entry_blocks, reference_blocks, combos):
+        for layer_entry, layer_ref in zip(step_entry, step_ref):
+            for vec_entry, vec_ref in zip(layer_entry, layer_ref):
+                for row in range(vec_ref.shape[0]):
+                    if row in used:
+                        if not torch.equal(vec_entry[row], vec_ref[row]):
+                            return False
+                    elif vec_entry[row].abs().max().item() != 0:
+                        return False  # unused pairs read the zero row
+    return True
+
+
+@cuda
+def test_entry_build_keeps_only_used_pairs(tmp_path, monkeypatch):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    entry = _entry_online(tmp_path)
+    assert (
+        entry.entry_params.shape[0] == 16 * (2 + 1) + 1
+    )  # plans x (width + 1) + zero row
+    entry.build(plans, embed=_embed, step_combos=combos)
+    assert len(entry._free_entries) == 16 * 3 - 3 * len(plans)
+    assert _same_on(_blocks(entry, plans), _blocks(reference, plans), combos)
+    entry.build(plans, embed=_embed, step_combos=combos)  # pure hit
+    assert entry.stats.built_plans == len(plans)
+
+
+@cuda
+def test_entry_prefetch_then_extra_pair(tmp_path, monkeypatch):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    entry = _entry_online(tmp_path)
+    assert entry.start_build(plans, embed=_embed, step_combos=combos)
+    # Denoising finds one more pair on the last step (audio timestep, visual):
+    # the prefetched entries land, the extra one is built into the same plan.
+    wider = list(combos)
+    wider[-1] = combos[-1] | {3}
+    entry.build(plans, embed=_embed, step_combos=wider)
+    assert entry._pending is None
+    assert _same_on(_blocks(entry, plans), _blocks(reference, plans), wider)
+
+
+@cuda
+def test_entry_export_and_selective_sidecar_load(tmp_path, monkeypatch):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    sidecar = tmp_path / "adaln-entries.safetensors"
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
+    exporter = _entry_online(tmp_path, variant="fl2va")
+    # The exporting request had no audio rows on plan 1, so it records 2 pairs there.
+    export_combos = list(combos)
+    export_combos[1] = frozenset({0, 1})
+    with pytest.raises(adaln_cache.MiniMaxH3AdalnExportFinished):
+        exporter.build(plans, embed=_embed, step_combos=export_combos)
+    monkeypatch.delenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT")
+
+    extents, metadata = read_safetensors_header(str(sidecar))
+    assert metadata["format_version"] == "3"
+    entries = extents["entry_params"]
+    assert entries.shape[:3] == (3, len(plans), 2)
+    assert (
+        entries.offset % DIRECT_ALIGN == 0
+        and (entries.shape[3] * 2) % DIRECT_ALIGN == 0
+    )
+    assert json.loads(metadata["used_combos"]) == [sorted(c) for c in export_combos]
+    assert adaln_cache.adaln_sidecar_format(str(sidecar)) == "3"
+
+    loaded = adaln_cache.MiniMaxH3AdalnEntryCache(
+        _ARCH, path=str(sidecar), model_variant="fl2va"
+    )
+    loaded.load(torch.device("cuda"))
+    assert sum(len(rows) for rows in loaded._entry_rows.values()) == 3 * len(plans) - 1
+    assert _same_on(_blocks(loaded, plans), _blocks(reference, plans), export_combos)
+    # A later request that does carry audio rows on plan 1 reads that entry on demand.
+    loaded.ensure_entries(plans, step_combos=combos)
+    assert _same_on(_blocks(loaded, plans), _blocks(reference, plans), combos)
+    # Past plans x (width + 1) pairs the table refuses rather than overrun.
+    wider = list(combos)
+    wider[2] = combos[2] | {3}
+    with pytest.raises(ValueError, match="entry table is full"):
+        loaded.ensure_entries(plans, step_combos=wider)
+
+    # A flipped byte in a used entry is caught by its per-entry sha256.
+    raw = bytearray(sidecar.read_bytes())
+    raw[entries.offset + 100] ^= 0xFF  # type 0, plan 0, timestep 0 is always used
+    corrupt = tmp_path / "corrupt.safetensors"
+    corrupt.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="sha256"):
+        adaln_cache.MiniMaxH3AdalnEntryCache(
+            _ARCH, path=str(corrupt), model_variant="fl2va"
+        ).load(torch.device("cuda"))
+
+
+def test_adaln_step_combos_use_every_row():
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
+        MiniMaxH3DenoiseBranch,
+    )
+
+    branch = MiniMaxH3DenoiseBranch.__new__(MiniMaxH3DenoiseBranch)
+    # visual, text, padding (-1 -> visual), audio
+    branch.adaln_token_tags = torch.tensor([0, 0, 1, 1, -1, 2]).clamp(min=0)
+    two = torch.tensor([0, 0, 0, 0, 0, 1])  # audio rows on the second timestep
+    one = torch.zeros(6, dtype=torch.long)
+    plan = [(None, one, None), (None, two, None), (None, two, None)]
+    combos = branch.adaln_step_combos(plan)
+    assert combos == [frozenset({0, 1, 2}), frozenset({0, 1, 5}), frozenset({0, 1, 5})]
+
+
 def _warnings(monkeypatch) -> list[str]:
     seen: list[str] = []
     monkeypatch.setattr(
@@ -324,19 +478,24 @@ def test_preflight_takes_the_same_decisions_from_every_rank_s_facts():
 # -- the online build as the sidecar's fallback (startup only) -------------------------------------
 
 
-def _export_sidecar(tmp_path, monkeypatch, plans) -> Path:
-    sidecar = tmp_path / "adaln-plans.safetensors"
+def _export_sidecar(
+    tmp_path, monkeypatch, plans, *, entries: bool = False, combos=None
+) -> Path:
+    sidecar = tmp_path / (
+        "adaln-entries.safetensors" if entries else "adaln-plans.safetensors"
+    )
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
-    exporter = _online(tmp_path, variant="fl2va")
+    exporter = (_entry_online if entries else _online)(tmp_path, variant="fl2va")
     with pytest.raises(adaln_cache.MiniMaxH3AdalnExportFinished):
-        exporter.build(plans, embed=_embed)
+        exporter.build(plans, embed=_embed, step_combos=combos)
     monkeypatch.delenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT")
     return sidecar
 
 
-def _sidecar_first(tmp_path, sidecar, *, variant: str = "fl2va"):
+def _sidecar_first(tmp_path, sidecar, *, entries: bool = False, variant: str = "fl2va"):
     """A cache built the way the loader does with a sidecar path: the checkpoint as its fallback."""
-    cache = MiniMaxH3AdalnCache(
+    cls = adaln_cache.MiniMaxH3AdalnEntryCache if entries else MiniMaxH3AdalnCache
+    cache = cls(
         _ARCH,
         path=str(sidecar),
         weight_files=[str(tmp_path / "model.safetensors")],
@@ -344,8 +503,7 @@ def _sidecar_first(tmp_path, sidecar, *, variant: str = "fl2va"):
         max_plans=16,
         max_plan_width=2,
     )
-    cache.load(torch.device("cuda"))
-    return cache
+    return cache.load(torch.device("cuda"))
 
 
 def _corrupt(sidecar: Path, tensor: str, at: int = 10) -> Path:
@@ -409,6 +567,29 @@ def test_unusable_sidecar_falls_back_to_the_online_build(
         )
 
 
+@cuda
+def test_corrupt_entry_sidecar_falls_back_to_the_online_entry_build(
+    tmp_path, monkeypatch
+):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    # The rejected format-3 sidecar falls back to the entry layout only where ONLINE selects it.
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(
+        tmp_path, _corrupt(sidecar, "entry_params", at=100), entries=True
+    )
+    assert len(warned) == 1 and "sha256" in warned[0]
+    # the failed load left nothing behind: the online table has its own size and free lists
+    assert cache._sidecar_entries is None and cache.max_plans == 16
+    assert len(cache._free_slots) == 16 and not cache._slots
+    cache.build(plans, embed=_embed, step_combos=combos)
+    assert _same_on(_blocks(cache, plans), _blocks(reference, plans), combos)
+
+
 def test_online_option_resolves(monkeypatch):
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         MiniMaxH3AdalnOnline as Online,
@@ -417,11 +598,13 @@ def test_online_option_resolves(monkeypatch):
 
     monkeypatch.delenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", raising=False)
     assert minimax_h3_adaln_options() == (o := minimax_h3_adaln_options())
-    assert (o.online, o.direct) == (Online.CHECKPOINT, False)
+    assert (o.online, o.direct, o.entry) == (Online.CHECKPOINT, False, False)
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "Direct")
     assert minimax_h3_adaln_options() == type(o)(Online.DIRECT)
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "o_direct")
-    with pytest.raises(ValueError, match="expected one of checkpoint, direct$"):
+    with pytest.raises(
+        ValueError, match="expected one of checkpoint, direct, direct-entry"
+    ):
         minimax_h3_adaln_options()
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         minimax_h3_adaln_gpu_plans,
@@ -438,6 +621,83 @@ def test_online_option_resolves(monkeypatch):
         minimax_h3_adaln_gpu_plans()
 
 
+@cuda
+def test_uncovered_request_reserves_no_sidecar_entries(tmp_path, monkeypatch):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    # The exporting request had no audio rows on plan 1: a later request reads that entry on demand.
+    export_combos = list(combos)
+    export_combos[1] = frozenset({0, 1})
+    sidecar = _export_sidecar(
+        tmp_path, monkeypatch, plans, entries=True, combos=export_combos
+    )
+    loaded = adaln_cache.MiniMaxH3AdalnEntryCache(
+        _ARCH, path=str(sidecar), model_variant="fl2va"
+    )
+    loaded.load(torch.device("cuda"))
+    free = len(loaded._free_entries)
+    rows = {slot: dict(r) for slot, r in loaded._entry_rows.items()}
+    # Plan 1 would need an on-demand entry, but the last plan is not in the sidecar at all.
+    uncovered = _schedule(16)[12:13]
+    for _ in range(3):
+        with pytest.raises(ValueError, match="does not cover"):
+            loaded.ensure_entries(
+                plans + uncovered, step_combos=combos + [frozenset({0})]
+            )
+    assert len(loaded._free_entries) == free
+    assert {slot: dict(r) for slot, r in loaded._entry_rows.items()} == rows
+    loaded.ensure_entries(
+        plans, step_combos=combos
+    )  # the covered request still reads its entry
+    assert len(loaded._free_entries) == free - 1
+
+
+def _with_metadata(sidecar: Path, name: str, value) -> Path:
+    """A copy of the sidecar whose header metadata[name] is replaced, or dropped for None (header length kept)."""
+    raw = bytearray(sidecar.read_bytes())
+    (n,) = struct.unpack("<Q", raw[:8])
+    header = json.loads(raw[8 : 8 + n])
+    if value is None:
+        del header["__metadata__"][name]
+    else:
+        header["__metadata__"][name] = json.dumps(value)
+    text = json.dumps(header, separators=(",", ":")).encode()
+    assert len(text) <= n
+    raw[8 : 8 + n] = text + b" " * (n - len(text))
+    out = sidecar.with_name(f"{name}-" + sidecar.name)
+    out.write_bytes(bytes(raw))
+    return out
+
+
+@cuda
+@pytest.mark.parametrize(
+    "name, value, message",
+    [
+        ("used_combos", [[0, 1]], "used_combos should hold one list per plan"),
+        ("used_combos", "x", "used_combos should hold one list per plan"),
+        ("entry_sha256", ["00"], "entry_sha256 should hold"),
+        ("entry_sha256", None, "entry_sha256 is missing"),
+    ],
+)
+def test_malformed_entry_metadata_falls_back(
+    tmp_path, monkeypatch, name, value, message
+):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    # The rejected format-3 sidecar falls back to the entry layout only where ONLINE selects it.
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(tmp_path, _with_metadata(sidecar, name, value), entries=True)
+    assert len(warned) == 1 and message in warned[0]
+    assert cache.path is None and cache._sidecar_entries is None
+    with pytest.raises(ValueError, match=message):
+        adaln_cache.MiniMaxH3AdalnEntryCache(
+            _ARCH, path=str(_with_metadata(sidecar, name, value)), model_variant="fl2va"
+        ).load(torch.device("cuda"))
+
+
 def test_direct_build_tp_limit_applies_only_to_the_online_build(tmp_path, monkeypatch):
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
     monkeypatch.setattr(adaln_cache, "_parallel_sizes", lambda: (2, 1, 2))
@@ -450,8 +710,7 @@ def test_direct_build_tp_limit_applies_only_to_the_online_build(tmp_path, monkey
     served = MiniMaxH3AdalnCache(
         _ARCH, path=str(tmp_path / "s.safetensors"), weight_files=weights, max_plans=4
     )
-    served.load(torch.device("cpu"))
-    assert served.weight_files is None
+    assert served.load(torch.device("cpu")) is served and served.weight_files is None
 
 
 def test_malformed_sidecar_header_is_a_value_error(tmp_path):
@@ -465,6 +724,8 @@ def test_malformed_sidecar_header_is_a_value_error(tmp_path):
         path.write_bytes(struct.pack("<Q", len(raw)) + raw)
         with pytest.raises(ValueError, match="malformed safetensors header"):
             read_safetensors_header(str(path))
+        with pytest.raises(ValueError):
+            adaln_cache.adaln_sidecar_format(str(path))
     path.write_bytes(struct.pack("<Q", 2**64 - 1))
     with pytest.raises(ValueError, match="header length .* exceeds the file"):
         read_safetensors_header(str(path))
@@ -501,6 +762,30 @@ def test_export_run_ranks_agree_on_the_build(tmp_path, monkeypatch):
     assert len(gathered) == 2
 
 
+def test_entry_table_needs_cuda(tmp_path, monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    weights = tmp_path / "model.safetensors"
+    _write_weights(weights)
+    online = adaln_cache.MiniMaxH3AdalnEntryCache(
+        _ARCH, weight_files=[str(weights)], max_plans=4, max_plan_width=2
+    )
+    with pytest.raises(ValueError, match="direct-entry builds its table on a CUDA"):
+        online.load(torch.device("cpu"))
+    # A format-3 sidecar cannot load there either; ONLINE=checkpoint falls back to
+    # the plan table on that device.
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "checkpoint")
+    warned = _warnings(monkeypatch)
+    cache = adaln_cache.MiniMaxH3AdalnEntryCache(
+        _ARCH,
+        path=str(tmp_path / "entries.safetensors"),
+        weight_files=[str(weights)],
+        max_plans=4,
+        max_plan_width=2,
+    ).load(torch.device("cpu"))
+    assert type(cache) is MiniMaxH3AdalnCache and cache.path is None
+    assert "onto a CUDA device" in warned[0]
+
+
 @cuda
 def test_prefetch_thread_that_cannot_start_returns_its_slots(tmp_path, monkeypatch):
     plans = _schedule()
@@ -514,6 +799,31 @@ def test_prefetch_thread_that_cannot_start_returns_its_slots(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="can't start new thread"):
         cache.start_build(plans, embed=_embed)
     assert cache._pending is None and len(cache._free_slots) == cache.max_plans
+
+
+@cuda
+def test_failed_entry_publication_returns_slots_and_entries(tmp_path, monkeypatch):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    cache = _entry_online(tmp_path)
+    free = len(cache._free_entries)
+
+    def no_memory(self, writes):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            adaln_cache.MiniMaxH3AdalnEntryCache, "_prepare_publication", no_memory
+        )
+        with pytest.raises(torch.OutOfMemoryError):
+            cache.build(plans, embed=_embed, step_combos=combos)
+    assert not cache._slots and len(cache._free_slots) == cache.max_plans
+    assert len(cache._free_entries) == free and not cache._entry_rows
+    cache.build(plans, embed=_embed, step_combos=combos)
+    assert _same_on(_blocks(cache, plans), _blocks(reference, plans), combos)
 
 
 def test_sidecar_without_a_checkpoint_to_check_against_warns():
@@ -617,6 +927,27 @@ def test_export_with_data_parallelism_is_refused(tmp_path, monkeypatch):
         cache.load(torch.device("cpu"))
 
 
+@cuda
+def test_rejected_sidecar_falls_back_to_the_layout_online_selects(
+    tmp_path, monkeypatch
+):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    # A format-3 file makes this rank start as an entry cache; rejected, every rank
+    # builds the layout ONLINE=direct selects (per plan), so this one switches class.
+    _warnings(monkeypatch)
+    cache = _sidecar_first(
+        tmp_path, _corrupt(sidecar, "entry_params", at=100), entries=True
+    )
+    assert type(cache) is MiniMaxH3AdalnCache and cache.path is None
+    cache.build(plans, embed=_embed)
+    assert _same(_slabs(cache, plans), _slabs(reference, plans))
+
+
 def test_preflight_rejects_different_sidecars_on_different_ranks():
     everyone = [{"sidecar": "", "digest": "aaaa"}, {"sidecar": "", "digest": "bbbb"}]
     plan = adaln_cache._adaln_preflight(everyone, sidecar_configured=True)
@@ -666,6 +997,34 @@ def test_sidecar_from_changed_projection_weights_falls_back(tmp_path, monkeypatc
     )
     with pytest.raises(ValueError, match="exported from other weights"):
         served.load(torch.device("cuda"))
+
+
+@cuda
+def test_corrupt_unread_entry_rejects_the_sidecar_at_startup(tmp_path, monkeypatch):
+    """An entry the load leaves out is still checked then, not on one rank mid-request."""
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
+    extents, metadata = read_safetensors_header(str(sidecar))
+    used = json.loads(metadata["used_combos"])
+    entry = extents["entry_params"]
+    _, count, width, stride = entry.shape
+    unused = next(
+        (kind, p, j)
+        for kind in range(3)
+        for p in range(count)
+        for j in range(plans[p].numel())
+        if j * 3 + kind not in used[p]
+    )
+    kind, p, j = unused
+    at = ((kind * count + p) * width + j) * stride * 2 + 10
+    warned = _warnings(monkeypatch)
+    cache = _sidecar_first(
+        tmp_path, _corrupt(sidecar, "entry_params", at=at), entries=True
+    )
+    assert cache.path is None and len(warned) == 1
+    assert f"(type {kind}, plan {p}, timestep {j}) fails its sha256" in warned[0]
 
 
 @cuda

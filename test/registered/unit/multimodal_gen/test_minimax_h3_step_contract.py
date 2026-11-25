@@ -130,7 +130,7 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     calls = []
     plans = []
 
-    def prepare_plans(timesteps, exportable=True):
+    def prepare_plans(timesteps, step_combos=None, exportable=True):
         plans.extend(timesteps)
         return None
 
