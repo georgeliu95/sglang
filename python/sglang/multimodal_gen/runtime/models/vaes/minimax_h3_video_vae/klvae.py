@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import List, Union
 
 import numpy as np
@@ -80,6 +81,24 @@ def get_tile_parallel_state():
     if not dist.is_initialized() or not model_parallel_is_initialized():
         return 0, 1
     return get_decode_parallel_rank(), get_decode_parallel_world_size()
+
+
+def tiles_fp16() -> bool:
+    """SGLANG_H3_VAE_TILE_FP16: decoded tiles kept and gathered as fp16, blended in fp32.
+
+    Unset: on under the GB10 delivery profile (SGLANG_H3_GB10_DELIVERY=1), off
+    otherwise. Applies whatever the tile world size, so one rank and many give
+    the same frames.
+    """
+    raw = envs.SGLANG_H3_VAE_TILE_FP16
+    if raw is None or not raw.strip():
+        return os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"SGLANG_H3_VAE_TILE_FP16={raw!r}: expected 1 or 0")
 
 
 class DiagonalGaussianDistribution(object):
@@ -502,6 +521,9 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         decoded_tasks = self._run_tile_tasks(
             z_tiles, local_tile_indices, self.decode, tile_batch=tile_batch
         )
+        fp16_tiles = tiles_fp16()
+        if fp16_tiles:
+            decoded_tasks = [task.half() for task in decoded_tasks]
 
         if tile_world_size > 1:
             all_decoded = self._all_gather_tiled_results(decoded_tasks, num_tiles)
@@ -511,7 +533,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         rows = [[None for _ in range(j_max)] for _ in range(i_max)]
         for idx, decoded in enumerate(all_decoded):
             i, j = idx // j_max, idx % j_max
-            rows[i][j] = decoded.to(z.device)
+            tile = decoded.to(z.device)
+            rows[i][j] = tile.float() if fp16_tiles else tile
 
         dec = self._assemble_tiles(rows, y_overlap, x_overlap)
         return dec

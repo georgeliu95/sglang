@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     SGLANG_H3_NCCL_FREE: bool = False
     SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
     SGLANG_H3_SPARK_GATHER_SLICE_MIB: int = 8
+    SGLANG_H3_VAE_TILE_FP16: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY: bool = True
@@ -411,6 +412,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_H3_SPARK_GATHER_SLICE_MIB": _lazy_int(
         "SGLANG_H3_SPARK_GATHER_SLICE_MIB", 8
     ),
+    # MiniMax H3 video VAE tiled decode: keep and gather the decoded tiles as
+    # fp16 (each rounded once after the decoder's fp32 output projection) and
+    # blend them in fp32 after the gather. Half the tile memory and AllGather
+    # traffic; frames differ from the fp32 path by at most one 8-bit level on
+    # about 1% of values (LPIPS 2e-5, SSIM 0.9999 before x264; the encoded MP4
+    # is as far from the fp32 frames as the fp32 path's). Default on under
+    # SGLANG_H3_GB10_DELIVERY=1, off otherwise; 1/0 overrides.
+    "SGLANG_H3_VAE_TILE_FP16": _lazy_str("SGLANG_H3_VAE_TILE_FP16"),
     # Offline export run ("early exit"): the first online build's AdaLN table
     # is written by rank 0 as a sidecar for --minimax-h3-adaln-cache-path
     # (never overwrites), then the request fails on every rank with
