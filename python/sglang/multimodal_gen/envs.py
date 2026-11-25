@@ -51,6 +51,10 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB: int = 64
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT: int = 20461
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB: int = 8
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: int = 128
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY: bool = True
@@ -333,8 +337,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS": _lazy_str(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS"
     ),
-    # How the online AdaLN table is built (resolved by
-    # minimax_h3_adaln_options()):
+    # How the online AdaLN table is built (resolved, with SHARE, by
+    # minimax_h3_adaln_options(): defaults and the checks of the pair):
     # checkpoint: the original build, adaln_proj read through the page cache,
     #   one GEMM per plan, the table per plan.
     # direct: adaln_proj read with O_DIRECT into two pinned staging buffers of
@@ -352,6 +356,36 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB": _lazy_int(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB", 64
+    ),
+    # Whether ranks share the direct online build: ranks 1..N-1 read and
+    # project the layers round-robin, rank 0 reads nothing (with single-copy
+    # text encoding it is the rank reading the text encoder from its drive),
+    # and every layer is broadcast from the rank that built it.
+    # off: every rank builds alone. rdma: ulysses_head_pipeline's spark_rdma
+    #   SparkCommunicator (RoCE, binomial tree; 2, 4 or 8 ranks), connected at
+    #   load and closed after each build's exchange. gloo: the build's own Gloo
+    #   group (on Spark the 10 GbE management NIC unless GLOO_SOCKET_IFNAME says
+    #   otherwise). auto: rdma when every rank can use it, else gloo.
+    # Default off. Needs a direct mode; not used with data or tensor
+    # parallelism (the startup summary says why).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE"
+    ),
+    # First TCP port of the RDMA communicator's connections; a group of N ranks
+    # uses ports below PORT + 2 * (N - 1).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT", 20461
+    ),
+    # Bytes per RDMA broadcast. While connected, each rank pins 2 x (N - 1) x
+    # CHUNK_MIB of registered host staging (8 ranks, 8 MiB: 112 MiB).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB", 8
+    ),
+    # With spark_rdma (SHARE=rdma, or auto where every rank has it), a build whose
+    # exchange is smaller than this goes over Gloo: below it, connecting the
+    # communicator costs more than Gloo's slower copy. 0: always spark_rdma.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB", 128
     ),
     # Offline export run ("early exit"): the first online build's AdaLN table
     # is written by rank 0 as a sidecar for --minimax-h3-adaln-cache-path

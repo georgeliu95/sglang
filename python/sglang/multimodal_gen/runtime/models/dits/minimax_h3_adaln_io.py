@@ -340,6 +340,12 @@ class StagedDirectReader:
         self.stats.bytes += extent.nbytes
         self.stats.seconds += time.perf_counter() - began
 
+    def staging_buffers(self) -> list[torch.Tensor]:
+        """The pinned staging, idle (every copy out of it finished), for other host transfers."""
+        self.stream.synchronize()
+        self._events = [None] * len(self._events)
+        return list(self._buffers)
+
     def record(self) -> torch.cuda.Event:
         """An event on the copy stream after every copy issued so far."""
         event = torch.cuda.Event()

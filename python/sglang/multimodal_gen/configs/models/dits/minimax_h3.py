@@ -20,9 +20,19 @@ class MiniMaxH3AdalnOnline(str, Enum):
     DIRECT_ENTRY = "direct-entry"
 
 
+class MiniMaxH3AdalnShare(str, Enum):
+    """SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: whether and how ranks share the direct build."""
+
+    OFF = "off"
+    AUTO = "auto"
+    RDMA = "rdma"
+    GLOO = "gloo"
+
+
 @dataclass(frozen=True)
 class MiniMaxH3AdalnOptions:
     online: MiniMaxH3AdalnOnline
+    share: MiniMaxH3AdalnShare
 
     @property
     def direct(self) -> bool:
@@ -48,13 +58,31 @@ def _adaln_choice(name: str, kind: type[Enum], default: Enum) -> Enum:
 
 
 def minimax_h3_adaln_options() -> MiniMaxH3AdalnOptions:
-    """The online AdaLN build option, from SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE (default checkpoint)."""
+    """The online AdaLN build options, from their two environment variables.
+
+    Unset, they are checkpoint / off. A pair that cannot work together is an
+    error rather than one silently overriding the other.
+    """
     online = _adaln_choice(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
         MiniMaxH3AdalnOnline,
         MiniMaxH3AdalnOnline.CHECKPOINT,
     )
-    return MiniMaxH3AdalnOptions(online)
+    share = _adaln_choice(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
+        MiniMaxH3AdalnShare,
+        MiniMaxH3AdalnShare.OFF,
+    )
+    if (
+        online is MiniMaxH3AdalnOnline.CHECKPOINT
+        and share is not MiniMaxH3AdalnShare.OFF
+    ):
+        raise ValueError(
+            f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE={share.value} shares the direct "
+            "online AdaLN build, but SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=checkpoint "
+            "selects the original one; set ONLINE=direct or direct-entry, or SHARE=off"
+        )
+    return MiniMaxH3AdalnOptions(online, share)
 
 
 def minimax_h3_adaln_schedule_steps(spec: str | None) -> list[int]:

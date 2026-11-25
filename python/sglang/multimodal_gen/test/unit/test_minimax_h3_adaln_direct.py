@@ -102,6 +102,15 @@ def _slabs(cache, plans):
     return blocks, finals
 
 
+# What _agree_branch sends first: (branch, digest); _agree sends (problem, payload).
+_BRANCHES = ("hit", "host", "build", "skip")
+
+
+def _peer_agrees(obj):
+    """A peer that took the same branch, or prepared fine and holds the same rows."""
+    return obj if obj[0] in _BRANCHES else ("", obj[1])
+
+
 def _same(a, b) -> bool:
     return all(torch.equal(x, y) for x, y in zip(a[0], b[0])) and all(
         torch.equal(x, y) for x, y in zip(a[1], b[1])
@@ -442,6 +451,231 @@ def test_adaln_step_combos_use_every_row():
     assert combos == [frozenset({0, 1, 2}), frozenset({0, 1, 5}), frozenset({0, 1, 5})]
 
 
+class _Wire:
+    """Two ranks of a shared build, run one after the other in one process.
+
+    The builder (rank 1) builds first and every broadcast it roots records the
+    bytes; the receiver (rank 0) then replays them in the same order.
+    """
+
+    def __init__(self):
+        self.pieces: list[torch.Tensor] = []
+        self.rank = 1
+
+    def send_or_receive(self, tensor: torch.Tensor, root: int) -> None:
+        if self.rank == root:
+            self.pieces.append(tensor.clone())
+        else:
+            tensor.copy_(self.pieces.pop(0))
+
+
+class _FakeComm:
+    """The SparkCommunicator surface the AdaLN exchange uses."""
+
+    def __init__(self, wire: _Wire, chunk: int):
+        self.wire, self.logical_elements = wire, chunk
+        self.calls = 0
+        self.closed = False
+
+    @property
+    def rank(self) -> int:
+        return self.wire.rank
+
+    def broadcast(self, source, output, *, root):
+        assert source.data_ptr() == output.data_ptr()  # in place
+        assert output.numel() == self.logical_elements and output.dtype == torch.uint8
+        self.calls += 1
+        self.wire.send_or_receive(output, root)
+        return output
+
+    def wait(self):
+        assert not self.closed
+
+    def close(self):
+        self.closed = True
+
+
+def _shared_pair(monkeypatch, wire: _Wire, make, transport: str, chunk: int):
+    group = share = object()
+    real_rank, real_world = torch.distributed.get_rank, torch.distributed.get_world_size
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_rank",
+        lambda g=None: wire.rank if g is group else real_rank(g),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g=None: 2 if g is group else real_world(g),
+    )
+
+    def broadcast(tensor, src, group=None):
+        assert group is not None
+        wire.send_or_receive(tensor, src)
+
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    real_barrier = torch.distributed.barrier
+
+    def barrier(*args, group=None, **kwargs):
+        # The ranks run one after the other here, so the AdaLN group's barrier passes.
+        return None if group is share else real_barrier(*args, group=group, **kwargs)
+
+    monkeypatch.setattr(torch.distributed, "barrier", barrier)
+    real_gather = torch.distributed.all_gather_object
+
+    def all_gather_object(out, obj, group=None):
+        # The ranks run one after the other: each agreement sees the peer as fine,
+        # taking the same branch and about to exchange the same rows.
+        if group is not share:
+            return real_gather(out, obj, group=group)
+        peer = _peer_agrees(obj)
+        out[:] = [obj, peer] if wire.rank == 0 else [peer, obj]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    caches = []
+    for _ in range(2):
+        cache = make()
+        cache._share_group = group
+        if transport == "rdma":
+            cache.comms = []
+
+            def connect(_cache=cache):
+                comm = _FakeComm(wire, chunk)
+                _cache.comms.append(comm)
+                return comm
+
+            cache._share_connect = connect
+            cache._share_chunk = chunk
+            cache._share_rdma_min = 0  # these exchanges are small: spark_rdma anyway
+            cache._share_comm = connect()  # connected at load
+        cache.reports = []
+        original = cache._project_plans_direct
+
+        def capture(*args, _original=original, _reports=cache.reports, **kwargs):
+            done, report = _original(*args, **kwargs)
+            _reports.append(report)
+            return done, report
+
+        cache._project_plans_direct = capture
+        caches.append(cache)
+    return caches  # builder, receiver
+
+
+@cuda
+@pytest.mark.parametrize("transport", ["rdma", "gloo"])
+def test_shared_build_receiver_matches_local_build(tmp_path, monkeypatch, transport):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    wire = _Wire()
+    # 1000 bytes per broadcast: every layer spans several pieces, the last padded.
+    builder, receiver = _shared_pair(
+        monkeypatch, wire, lambda: _online(tmp_path), transport, 1000
+    )
+    builder.build(plans, embed=_embed)
+    assert (
+        builder.reports[-1]["layers"]
+        == f"{_ARCH.num_layers + 1} of {_ARCH.num_layers + 1}"
+    )
+    wire.rank = 0
+    receiver.build(plans, embed=_embed)
+    assert not wire.pieces
+    assert receiver.reports[-1]["layers"] == f"0 of {_ARCH.num_layers + 1}"
+    assert (
+        f"over {'spark_rdma' if transport == 'rdma' else 'Gloo'}"
+        in receiver.reports[-1]["exchange"]
+    )
+    assert _same(_slabs(receiver, plans), _slabs(builder, plans))
+    assert _same(_slabs(receiver, plans), _slabs(reference, plans))
+    if transport != "rdma":
+        return
+    # The communicator connected at load carried this build and was closed after it.
+    assert receiver._share_comm is None and builder._share_comm is None
+    assert [c.closed for c in receiver.comms] == [True]
+    assert receiver.comms[0].calls == builder.comms[0].calls > _ARCH.num_layers + 1
+    # A later build (new timesteps) reconnects, exchanges and closes again.
+    extra = _schedule(16)[12:]
+    reference.build(extra, embed=_embed)
+    wire.rank = 1
+    builder.build(extra, embed=_embed)
+    wire.rank = 0
+    receiver.build(extra, embed=_embed)
+    assert not wire.pieces
+    assert "reconnected in" in receiver.reports[-1]["exchange"]
+    assert [c.closed for c in receiver.comms] == [
+        True,
+        True,
+    ] and receiver._share_comm is None
+    assert _same(_slabs(receiver, extra), _slabs(reference, extra))
+
+
+@cuda
+@pytest.mark.parametrize("transport", ["rdma", "gloo"])
+def test_shared_entry_build_receiver_matches_local_build(
+    tmp_path, monkeypatch, transport
+):
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    wire = _Wire()
+    builder, receiver = _shared_pair(
+        monkeypatch, wire, lambda: _entry_online(tmp_path), transport, 1000
+    )
+    builder.build(plans, embed=_embed, step_combos=combos)
+    wire.rank = 0
+    receiver.build(plans, embed=_embed, step_combos=combos)
+    assert not wire.pieces
+    assert f"{3 * len(plans)} entries" in receiver.reports[-1]["exchange"]
+    assert _same_on(_blocks(receiver, plans), _blocks(reference, plans), combos)
+
+
+def _fake_ulysses(monkeypatch, *, version=None, devices=("roceP2p1s0f0",), build=None):
+    """Install a stand-in ulysses_head_pipeline.spark_rdma in sys.modules."""
+    import sys
+    import types
+
+    package = types.ModuleType("ulysses_head_pipeline")
+    module = types.ModuleType("ulysses_head_pipeline.spark_rdma")
+    transport = types.ModuleType("ulysses_head_pipeline.spark_rdma.transport")
+    if version is not None:
+        module.COLLECTIVES_VERSION = version
+    module.build_collectives = build or (
+        lambda directory: Path("/cache/libspark_collectives.so")
+    )
+    transport.rdma_devices = lambda: list(devices)
+    package.spark_rdma, module.transport = module, transport
+    monkeypatch.setitem(sys.modules, "ulysses_head_pipeline", package)
+    monkeypatch.setitem(sys.modules, "ulysses_head_pipeline.spark_rdma", module)
+    monkeypatch.setitem(
+        sys.modules, "ulysses_head_pipeline.spark_rdma.transport", transport
+    )
+
+
+def test_prepare_rdma_explains_why_not(monkeypatch):
+    import sys
+
+    prepare = MiniMaxH3AdalnCache._prepare_rdma
+    monkeypatch.setitem(sys.modules, "ulysses_head_pipeline", None)  # not installed
+    library, why = prepare(8)
+    assert library is None and "does not import" in why
+    _fake_ulysses(monkeypatch)  # a build from before COLLECTIVES_VERSION
+    assert "collectives version 1, need 2" in prepare(8)[1]
+    _fake_ulysses(monkeypatch, version=2, devices=())
+    assert prepare(8) == (None, "no active RoCE device")
+
+    def broken(directory):
+        raise OSError("nvcc not found")
+
+    _fake_ulysses(monkeypatch, version=2, build=broken)
+    assert "collectives build failed (OSError: nvcc not found)" in prepare(8)[1]
+    _fake_ulysses(monkeypatch, version=2)
+    assert prepare(3)[1] == "the exchange needs 2, 4 or 8 ranks, not 3"
+    assert prepare(4) == ("/cache/libspark_collectives.so", "")
+
+
 def _warnings(monkeypatch) -> list[str]:
     seen: list[str] = []
     monkeypatch.setattr(
@@ -451,28 +685,42 @@ def _warnings(monkeypatch) -> list[str]:
 
 
 def test_preflight_takes_the_same_decisions_from_every_rank_s_facts():
-    def decide(everyone, configured=True):
-        return adaln_cache._adaln_preflight(everyone, sidecar_configured=configured)
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+        MiniMaxH3AdalnShare as Share,
+    )
 
+    def decide(everyone, share=Share.AUTO, **kw):
+        args = dict(
+            world=len(everyone), dp=1, tp=1, sidecar_configured=False, can_build=True
+        )
+        args.update(kw)
+        return adaln_cache._adaln_preflight(everyone, share=share, **args)
+
+    ok = {"sidecar": None, "rdma": ""}
+    lacking = {
+        "sidecar": None,
+        "rdma": "ulysses_head_pipeline.spark_rdma does not import",
+    }
+    assert decide([ok] * 4).transport == "rdma"
+    plan = decide([ok, ok, lacking, ok])
+    assert plan.transport == "gloo" and "rank 2: ulysses_head_pipeline" in plan.notes[0]
+    with pytest.raises(ValueError, match="SHARE=rdma, but spark_rdma is not available"):
+        decide([ok, lacking], share=Share.RDMA)
+    assert decide([ok] * 2, share=Share.GLOO).transport == "gloo"
+    assert decide([ok] * 2, share=Share.OFF).transport is None
+    plan = decide([ok] * 8, dp=2)
+    assert plan.transport is None and "data-parallel replicas" in plan.notes[0]
+    assert decide([ok] * 4, tp=2).transport is None
     # The sidecar: on every rank or on none, with each failing rank named.
-    good = {"sidecar": ""}
-    bad = {"sidecar": "MiniMax H3 AdaLN cache fails its sha256"}
-    assert decide([good, good]).use_sidecar
-    plan = decide([good, bad, good])
+    good = {"sidecar": "", "rdma": None}
+    bad = {"sidecar": "MiniMax H3 AdaLN cache fails its sha256", "rdma": None}
+    plan = decide([good, good], sidecar_configured=True)
+    assert plan.use_sidecar and plan.transport is None  # a used sidecar needs no build
+    plan = decide([good, bad, good], sidecar_configured=True, share=Share.GLOO)
     assert not plan.use_sidecar and plan.sidecar_problems == [
         "rank 1: MiniMax H3 AdaLN cache fails its sha256"
     ]
-    assert "not used" in plan.describe("/s.safetensors")
-    plan = decide([{"sidecar": None}] * 2, configured=False)
-    assert not plan.use_sidecar and plan.describe(None) == "online build per rank"
-    with pytest.raises(ValueError, match="different settings .AdaLN host tier bytes"):
-        decide(
-            [
-                {"sidecar": None, "settings": {"AdaLN host tier bytes": b}}
-                for b in (0, 8)
-            ],
-            configured=False,
-        )
+    assert plan.transport == "gloo" and "not used" in plan.describe("/s.safetensors")
 
 
 # -- the online build as the sidecar's fallback (startup only) -------------------------------------
@@ -590,17 +838,32 @@ def test_corrupt_entry_sidecar_falls_back_to_the_online_entry_build(
     assert _same_on(_blocks(cache, plans), _blocks(reference, plans), combos)
 
 
-def test_online_option_resolves(monkeypatch):
+def test_online_options_resolve_as_a_pair(monkeypatch):
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         MiniMaxH3AdalnOnline as Online,
+        MiniMaxH3AdalnShare as Share,
         minimax_h3_adaln_options,
     )
 
-    monkeypatch.delenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", raising=False)
+    for key in (
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
+    ):
+        monkeypatch.delenv(key, raising=False)
     assert minimax_h3_adaln_options() == (o := minimax_h3_adaln_options())
-    assert (o.online, o.direct, o.entry) == (Online.CHECKPOINT, False, False)
+    assert (o.online, o.share, o.direct, o.entry) == (
+        Online.CHECKPOINT,
+        Share.OFF,
+        False,
+        False,
+    )
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE", "gloo")
+    with pytest.raises(
+        ValueError, match="SHARE=gloo shares the direct online AdaLN build"
+    ):
+        minimax_h3_adaln_options()
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "Direct")
-    assert minimax_h3_adaln_options() == type(o)(Online.DIRECT)
+    assert minimax_h3_adaln_options() == type(o)(Online.DIRECT, Share.GLOO)
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "o_direct")
     with pytest.raises(
         ValueError, match="expected one of checkpoint, direct, direct-entry"
@@ -698,6 +961,166 @@ def test_malformed_entry_metadata_falls_back(
         ).load(torch.device("cuda"))
 
 
+@cuda
+@pytest.mark.parametrize("transport", ["rdma", "gloo"])
+def test_failed_exchange_drains_queued_copies(tmp_path, monkeypatch, transport):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    wire = _Wire()
+    builder, receiver = _shared_pair(
+        monkeypatch, wire, lambda: _online(tmp_path), transport, 1000
+    )
+    builder.build(plans, embed=_embed)
+    # The builder stops half way: the receiver's later broadcasts find nothing on the wire.
+    del wire.pieces[len(wire.pieces) // 2 :]
+    wire.rank = 0
+    drained = []
+    monkeypatch.setattr(adaln_cache, "_drain", lambda stream: drained.append(stream))
+    with pytest.raises(IndexError):
+        receiver.build(plans, embed=_embed)
+    assert len(drained) == 1  # queued copies finished before the slots went back
+    assert not receiver._slots and len(receiver._free_slots) == receiver.max_plans
+
+
+@cuda
+def test_gloo_exchange_sends_layers_larger_than_the_staging(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    wire = _Wire()
+    builder, receiver = _shared_pair(
+        monkeypatch, wire, lambda: _online(tmp_path), "gloo", 1000
+    )
+    for cache in (builder, receiver):
+        small = [torch.empty(100, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        cache._reader.staging_buffers = lambda small=small: small
+    builder.build(plans, embed=_embed)
+    pieces = len(wire.pieces)
+    assert pieces > _ARCH.num_layers + 1  # every layer took several 100-byte pieces
+    wire.rank = 0
+    receiver.build(plans, embed=_embed)
+    assert not wire.pieces
+    assert _same(_slabs(receiver, plans), _slabs(reference, plans))
+
+
+@cuda
+def test_shared_build_stops_on_every_rank_when_one_rank_fails(tmp_path, monkeypatch):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    cache = _online(tmp_path)
+    group = object()
+    cache._share_group = group
+    real_world = torch.distributed.get_world_size
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g=None: 2 if g is group else real_world(g),
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None: 0)
+    seen = []
+
+    def all_gather_object(out, obj, group=None):
+        seen.append(obj)
+        peer = (
+            obj if obj[0] in _BRANCHES else ("OSError: read failed on the peer", obj[1])
+        )
+        out[:] = [obj, peer]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    with pytest.raises(
+        RuntimeError, match="preparing the build failed on rank 1: OSError"
+    ):
+        cache.build(plans, embed=_embed)
+    # Both ranks build; this rank prepared fine and said so.
+    assert [first for first, _ in seen] == ["build", ""]
+    assert not cache._slots and len(cache._free_slots) == cache.max_plans
+    # A prefetch declines alike instead of starting alone.
+    assert cache.start_build(plans, embed=_embed) is False
+    assert cache._pending is None and len(cache._free_slots) == cache.max_plans
+
+
+@cuda
+def test_shared_build_stops_sharing_when_the_ranks_disagree(tmp_path, monkeypatch):
+    """Ranks about to exchange different rows fail the build and build alone afterwards."""
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    cache = _online(tmp_path)
+    group = object()
+    cache._share_group = group
+    real_world = torch.distributed.get_world_size
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g=None: 2 if g is group else real_world(g),
+    )
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None: 0)
+
+    def all_gather_object(out, obj, group=None):
+        # Same branch, but other rows by the time the slots are prepared.
+        out[:] = [obj, obj if obj[0] in _BRANCHES else ("", "another schedule")]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    with pytest.raises(RuntimeError, match="disagree on what to build"):
+        cache.build(plans, embed=_embed)
+    assert cache._share_group is None
+    assert not cache._slots and len(cache._free_slots) == cache.max_plans
+
+    cache.build(plans, embed=_embed)  # alone now: no agreement, no exchange
+    assert _same(_slabs(cache, plans), _slabs(reference, plans))
+
+
+@cuda
+@pytest.mark.parametrize("peer", ["hit", "host"])
+def test_ranks_taking_different_branches_build_alone(tmp_path, monkeypatch, peer):
+    """A rank that finds its plans while a peer builds must not leave the peer in the exchange."""
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    cache = _online(tmp_path)
+    group = object()
+    cache._share_group = group
+    real_world = torch.distributed.get_world_size
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda g=None: 2 if g is group else real_world(g),
+    )
+    seen = []
+
+    def all_gather_object(out, obj, group=None):
+        seen.append(obj)
+        out[:] = [obj, (peer, "")]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    cache.build(plans, embed=_embed)  # no exception: every rank stops sharing alike
+    assert [first for first, _ in seen] == ["build"] and cache._share_group is None
+    assert _same(_slabs(cache, plans), _slabs(reference, plans))
+
+
+def test_failed_agreement_drains_the_build_stream(tmp_path, monkeypatch):
+    cache = MiniMaxH3AdalnCache(
+        _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
+    )
+    group = object()
+    cache._share_group = group
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: 2)
+
+    def broken(out, obj, group=None):
+        raise RuntimeError("Connection closed by peer")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", broken)
+    drained = []
+    monkeypatch.setattr(adaln_cache, "_drain", drained.append)
+    stream = object()
+    with pytest.raises(RuntimeError, match="Connection closed"):
+        cache._agree(None, "projecting this rank's layers", stream=stream)
+    assert drained == [stream] and cache._share_group is None
+
+
 def test_direct_build_tp_limit_applies_only_to_the_online_build(tmp_path, monkeypatch):
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
     monkeypatch.setattr(adaln_cache, "_parallel_sizes", lambda: (2, 1, 2))
@@ -730,6 +1153,29 @@ def test_malformed_sidecar_header_is_a_value_error(tmp_path):
     with pytest.raises(ValueError, match="header length .* exceeds the file"):
         read_safetensors_header(str(path))
     assert adaln_cache._sidecar_digest(str(path)) == ""  # the probe reports it
+
+
+@cuda
+def test_exchange_buffers_are_agreed_before_the_exchange(tmp_path, monkeypatch):
+    """A rank that cannot allocate the exchange's buffers says so in the agreement, not inside the exchange."""
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    wire = _Wire()
+    builder, _ = _shared_pair(
+        monkeypatch, wire, lambda: _online(tmp_path), "rdma", 1000
+    )
+
+    def no_memory(*args, **kwargs):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(builder, "_prepare_exchange", no_memory)
+    with pytest.raises(
+        RuntimeError,
+        match="projecting this rank's layers failed on rank 1: OutOfMemory",
+    ):
+        builder.build(plans, embed=_embed)
+    assert not wire.pieces and builder.comms[0].calls == 0  # nothing was broadcast
+    assert not builder._slots and len(builder._free_slots) == builder.max_plans
 
 
 def test_export_run_ranks_agree_on_the_build(tmp_path, monkeypatch):
@@ -826,6 +1272,60 @@ def test_failed_entry_publication_returns_slots_and_entries(tmp_path, monkeypatc
     assert _same_on(_blocks(cache, plans), _blocks(reference, plans), combos)
 
 
+def test_preflight_requires_the_same_settings_on_every_rank():
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3AdalnShare
+
+    def facts(share):
+        return {
+            "sidecar": None,
+            "rdma": None,
+            "settings": {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": share},
+        }
+
+    with pytest.raises(
+        ValueError,
+        match="different settings \\(SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: "
+        "rank 0 'gloo', rank 1 'off'\\)",
+    ):
+        adaln_cache._adaln_preflight(
+            [facts("gloo"), facts("off")],
+            share=MiniMaxH3AdalnShare.GLOO,
+            world=2,
+            dp=1,
+            tp=1,
+            sidecar_configured=False,
+            can_build=True,
+        )
+
+
+@cuda
+def test_rdma_that_cannot_connect_falls_back_to_gloo_under_auto(tmp_path, monkeypatch):
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _runtime()
+    weights = tmp_path / "model.safetensors"
+    _write_weights(weights)
+    opened = []
+
+    def open_share(self, device, transport, library):
+        opened.append(transport)
+        self._share_group = object()
+        if transport == "rdma":
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(MiniMaxH3AdalnCache, "_open_share", open_share)
+    warned = _warnings(monkeypatch)
+
+    def make():
+        return MiniMaxH3AdalnCache(_ARCH, weight_files=[str(weights)], max_plans=4)
+
+    cache = make()
+    cache._load_online(torch.device("cuda"), transport="rdma", gloo_fallback=True)
+    assert opened == ["rdma", "gloo"] and cache._share_group is not None
+    assert "spark_rdma could not connect" in warned[0]
+    with pytest.raises(RuntimeError, match="over rdma failed on rank 0: OSError"):
+        make()._load_online(torch.device("cuda"), transport="rdma")
+
+
 def test_sidecar_without_a_checkpoint_to_check_against_warns():
     cache = MiniMaxH3AdalnCache(_ARCH, path="/sidecar.safetensors")
     warned = []
@@ -865,6 +1365,74 @@ def test_prefetch_that_fails_after_reserving_returns_its_slots(tmp_path, monkeyp
         with pytest.raises(RuntimeError, match="out of memory"):
             cache.start_build(plans, embed=_embed)
     assert cache._pending is None and len(cache._free_slots) == cache.max_plans
+
+
+def test_failed_closing_barrier_leaves_the_communicator_to_close(monkeypatch):
+    cache = MiniMaxH3AdalnCache(_ARCH, weight_files=["w.safetensors"], max_plans=4)
+    comm = _FakeComm(_Wire(), 8)
+    cache._share_group, cache._share_comm = object(), comm
+
+    def barrier(*args, **kwargs):
+        raise RuntimeError("Connection closed by peer")
+
+    monkeypatch.setattr(torch.distributed, "barrier", barrier)
+    with pytest.raises(RuntimeError, match="Connection closed"):
+        cache._close_share_comm(agreed=True)
+    assert cache._share_comm is comm and not comm.closed
+    cache._stop_sharing("closing barrier failed")
+    assert comm.closed and cache._share_comm is None
+
+
+@cuda
+def test_shared_entry_build_agrees_on_its_publication(tmp_path, monkeypatch):
+    """A rank that cannot allocate its entry publication says so before any rank exchanges."""
+    plans = _schedule()
+    combos = _t2va_combos(plans)
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    wire = _Wire()
+    builder, _ = _shared_pair(
+        monkeypatch, wire, lambda: _entry_online(tmp_path), "gloo", 1000
+    )
+    free = len(builder._free_entries)
+
+    def no_memory(writes):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(builder, "_prepare_publication", no_memory)
+    with pytest.raises(
+        RuntimeError, match="preparing the build failed on rank 1: OutOfMemory"
+    ):
+        builder.build(plans, embed=_embed, step_combos=combos)
+    assert not wire.pieces and len(builder._free_entries) == free
+
+
+@cuda
+def test_small_exchange_goes_over_gloo_and_closes_the_communicator(
+    tmp_path, monkeypatch
+):
+    plans = _schedule()
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    reference = _online(tmp_path)
+    reference.build(plans, embed=_embed)
+    wire = _Wire()
+    builder, receiver = _shared_pair(
+        monkeypatch, wire, lambda: _online(tmp_path), "rdma", 1000
+    )
+    for cache in (builder, receiver):
+        cache._share_rdma_min = 128 << 20  # far above these few layers
+    builder.build(plans, embed=_embed)
+    wire.rank = 0
+    receiver.build(plans, embed=_embed)
+    assert not wire.pieces
+    assert (
+        "over Gloo (under the 128 MiB spark_rdma threshold)"
+        in (receiver.reports[-1]["exchange"])
+    )
+    assert _same(_slabs(receiver, plans), _slabs(reference, plans))
+    # Connected at load but not used: closed after the build all the same.
+    for cache in (builder, receiver):
+        assert cache.comms[0].calls == 0 and cache.comms[0].closed
+        assert cache._share_comm is None
 
 
 def test_startup_refuses_ranks_configured_differently(monkeypatch):
@@ -912,6 +1480,16 @@ def test_unreadable_setting_is_refused_after_the_gather(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="could not be read .*expected one of"):
         cache.load(torch.device("cpu"))
     assert len(gathered) == 1  # the other ranks were told, not left waiting
+    # A number that does not parse names its variable.
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB", "128MiB")
+    with pytest.raises(
+        ValueError, match="rank 0: SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: "
+    ):
+        MiniMaxH3AdalnCache(
+            _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
+        ).load(torch.device("cpu"))
+    assert len(gathered) == 2
 
 
 def test_export_with_data_parallelism_is_refused(tmp_path, monkeypatch):
@@ -949,8 +1527,21 @@ def test_rejected_sidecar_falls_back_to_the_layout_online_selects(
 
 
 def test_preflight_rejects_different_sidecars_on_different_ranks():
-    everyone = [{"sidecar": "", "digest": "aaaa"}, {"sidecar": "", "digest": "bbbb"}]
-    plan = adaln_cache._adaln_preflight(everyone, sidecar_configured=True)
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3AdalnShare
+
+    everyone = [
+        {"sidecar": "", "digest": "aaaa", "rdma": None},
+        {"sidecar": "", "digest": "bbbb", "rdma": None},
+    ]
+    plan = adaln_cache._adaln_preflight(
+        everyone,
+        share=MiniMaxH3AdalnShare.OFF,
+        world=2,
+        dp=1,
+        tp=1,
+        sidecar_configured=True,
+        can_build=True,
+    )
     assert not plan.use_sidecar
     assert "different sidecars (rank 0: aaaa, rank 1: bbbb)" in plan.sidecar_problems[0]
 

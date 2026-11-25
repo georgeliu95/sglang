@@ -21,6 +21,7 @@ from safetensors.torch import safe_open
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
+    MiniMaxH3AdalnShare,
     MiniMaxH3DiTArchConfig,
     minimax_h3_adaln_options,
 )
@@ -552,6 +553,8 @@ class _AdalnStartup:
 
     use_sidecar: bool
     sidecar_problems: list[str]
+    transport: str | None  # "rdma" or "gloo" for a shared build, None otherwise
+    notes: list[str]
 
     def describe(self, path: str | None) -> str:
         parts = []
@@ -562,18 +565,30 @@ class _AdalnStartup:
                 else f"sidecar {path} not used ({'; '.join(self.sidecar_problems)})"
             )
         if not self.use_sidecar:
-            parts.append("online build per rank")
-        return "; ".join(parts)
+            parts.append(
+                f"online build shared over {self.transport}"
+                if self.transport
+                else "online build per rank"
+            )
+        return "; ".join(parts + self.notes)
 
 
 def _adaln_preflight(
-    everyone: list[dict], *, sidecar_configured: bool
+    everyone: list[dict],
+    *,
+    share: MiniMaxH3AdalnShare,
+    world: int,
+    dp: int,
+    tp: int,
+    sidecar_configured: bool,
+    can_build: bool,
 ) -> _AdalnStartup:
     """The load decisions from every rank's facts; a pure function, so every rank reaches the same ones.
 
     facts["sidecar"]: None (none configured), "" (loaded) or why it cannot be
-    used; facts["settings"]: the AdaLN settings the ranks' collectives depend
-    on, which must be the same on every rank.
+    used; facts["rdma"]: None (not probed), "" (usable) or why not;
+    facts["settings"]: the AdaLN settings the build's collectives depend on,
+    which must be the same on every rank.
     """
     _check_startup_agreement(everyone)
     differing = {
@@ -606,7 +621,45 @@ def _adaln_preflight(
             + ")"
         ]
     use_sidecar = sidecar_configured and not problems
-    return _AdalnStartup(use_sidecar, problems if sidecar_configured else [])
+    notes: list[str] = []
+    transport = None
+    if not use_sidecar and can_build and share is not MiniMaxH3AdalnShare.OFF:
+        if world < 2:
+            notes.append("not shared: one rank")
+        elif dp > 1:
+            notes.append(
+                f"not shared: {dp} data-parallel replicas serve different requests, so "
+                "each rank builds alone (a prebuilt sidecar needs no exchange)"
+            )
+        elif tp > 1:
+            notes.append("not shared: tensor parallelism builds within its own group")
+        elif share is MiniMaxH3AdalnShare.GLOO:
+            transport = "gloo"
+        else:
+            missing = [
+                f"rank {rank}: {facts['rdma']}"
+                for rank, facts in enumerate(everyone)
+                if facts["rdma"] != ""
+            ]
+            if not missing:
+                transport = "rdma"
+            elif share is MiniMaxH3AdalnShare.AUTO:
+                transport = "gloo"
+                notes.append(
+                    "spark_rdma not available ("
+                    + "; ".join(missing[:3])
+                    + (f"; {len(missing) - 3} more ranks" if len(missing) > 3 else "")
+                    + "), so layers go over Gloo"
+                )
+            else:
+                raise ValueError(
+                    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE=rdma, but spark_rdma is not "
+                    f"available ({'; '.join(missing)}); set SHARE=auto (rdma where every "
+                    "rank has it, else Gloo), gloo or off"
+                )
+    return _AdalnStartup(
+        use_sidecar, problems if sidecar_configured else [], transport, notes
+    )
 
 
 class MiniMaxH3AdalnExportFinished(RuntimeError):
@@ -643,6 +696,11 @@ def _numerics_state() -> tuple:
 # kernels by M; against the runtime's M == 2, M == 4/8/16/64/96 were found
 # bit-identical and M == 32 not (see build()), so 16-plan batches are skipped.
 _BATCHED_PLAN_COUNTS = (48, 32, 8, 4, 2, 1)
+
+# The shared build's spark_rdma exchange needs ulysses_head_pipeline's collectives
+# at this COLLECTIVES_VERSION or later (earlier builds hang in multi-peer
+# collectives); an older or missing package means Gloo.
+_RDMA_COLLECTIVES_VERSION = 2
 
 # How to make a sidecar this server can load; appended to every "sidecar unusable"
 # and "plan not covered" message.
@@ -706,6 +764,8 @@ class _PendingBuild:
     error: BaseException | None = None
     report: dict = field(default_factory=dict)
     writes: dict | None = None
+    shared: bool = False
+    publication: object = None
 
 
 class MiniMaxH3AdalnCache(nn.Module):
@@ -795,6 +855,222 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._pending: _PendingBuild | None = None
         self._exported = False
         self._source_digest: str | None = None
+        # Shared build (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE, decided at load
+        # for every rank alike): a Gloo group used only by the build, so its
+        # broadcasts never interleave with another thread's collectives.
+        self._share_group = None
+        # Transport "rdma": the spark_rdma communicator the layers are broadcast
+        # over (set up through the Gloo group), open only from load or a build's
+        # exchange to the end of that build; _share_connect makes a new one.
+        self._share_comm = None
+        self._share_connect = None
+        self._share_chunk = 0  # bytes per spark_rdma broadcast
+        # Builds exchanging fewer bytes go over Gloo even with spark_rdma: below
+        # it, connecting the communicator costs more than Gloo's slower copy.
+        self._share_rdma_min = 0
+
+    def _open_share(
+        self, device: torch.device, transport: str, library: str | None
+    ) -> None:
+        """Set up the shared build the load preflight decided: its Gloo group and, for rdma, its communicator.
+
+        new_group is collective; every rank reaches it because the preflight
+        gave every rank the same decision. The communicator is connected here,
+        at load, so the first build (for a single-schedule deployment the only
+        one) registers no pinned memory under a request. Each build closes it
+        once its layers are exchanged: while open it keeps one progress thread
+        per peer polling and its registered staging pinned. A later build
+        reconnects.
+        """
+        from datetime import timedelta
+
+        from sglang.multimodal_gen import envs
+
+        self._share_group = torch.distributed.new_group(
+            backend="gloo", timeout=timedelta(seconds=300)
+        )
+        world = torch.distributed.get_world_size(self._share_group)
+        if transport == "gloo":
+            logger.info(
+                "MiniMax H3 AdaLN shared build: ranks 1..%d read and project the layers, "
+                "rank 0 only receives; layers broadcast over Gloo",
+                world - 1,
+            )
+            return
+        from ulysses_head_pipeline.spark_rdma import SparkCommunicator
+
+        chunk = max(1, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB) << 20
+        index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+
+        def connect():
+            with torch.cuda.device(index):
+                return SparkCommunicator(
+                    self._share_group,
+                    chunk,
+                    torch.uint8,
+                    port=envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT,
+                    device=index,
+                    library_path=library,
+                )
+
+        self._share_connect = connect
+        self._share_chunk = chunk
+        self._share_rdma_min = (
+            max(0, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB) << 20
+        )
+        began = time.perf_counter()
+        self._share_comm = connect()
+        logger.info(
+            "MiniMax H3 AdaLN shared build: ranks 1..%d read and project the layers, rank 0 "
+            "only receives; layers broadcast over spark_rdma (%s, %d MiB per broadcast, "
+            "%.0f MiB registered host staging while connected), connected in %.2f s; "
+            "closed after each build",
+            world - 1,
+            self._share_comm.algorithm_for("broadcast"),
+            chunk >> 20,
+            2 * (world - 1) * chunk / 2**20,
+            time.perf_counter() - began,
+        )
+
+    def _agree(
+        self,
+        problem: BaseException | None,
+        what: str,
+        *,
+        stream: torch.cuda.Stream | None = None,
+        payload: str = "",
+    ) -> None:
+        """A shared build's checkpoint: raise on every rank if any rank failed `what`.
+
+        Without it one rank's failure (a read, the timestep embedding) leaves
+        the others waiting in the exchange. Every rank of the build's group
+        calls this at the same point; the problems travel over its Gloo group.
+        payload: what this rank is about to exchange; ranks that disagree on it
+        would exchange mismatched rows, so that stops the build and the sharing.
+        """
+        if self._share_group is None:  # stopped meanwhile (the prefetch thread failed)
+            raise RuntimeError(
+                f"MiniMax H3 AdaLN shared build: {what}: sharing was stopped"
+            ) from problem
+        mine = "" if problem is None else f"{type(problem).__name__}: {problem}"
+        everyone = [("", "")] * torch.distributed.get_world_size(self._share_group)
+        try:
+            torch.distributed.all_gather_object(
+                everyone, (mine, payload), group=self._share_group
+            )
+        except Exception as exc:
+            if stream is not None:
+                _drain(stream)  # the caller hands this build's slots back next
+            self._stop_sharing(f"{what}: {type(exc).__name__}: {exc}")
+            raise
+        failed = [f"rank {r}: {why}" for r, (why, _) in enumerate(everyone) if why]
+        if not failed and len({digest for _, digest in everyone}) > 1:
+            self._stop_sharing(f"{what}: the ranks disagree on what to build")
+            failed = ["the ranks disagree on what to build (sharing stopped)"]
+        if failed:
+            if stream is not None:
+                _drain(stream)
+            raise RuntimeError(
+                f"MiniMax H3 AdaLN shared build: {what} failed on "
+                f"{'; '.join(failed)}; no rank uses this build"
+            ) from problem
+
+    def _agree_branch(self, branch: str, missing=None, needs=None) -> None:
+        """A shared build's first step for a request: every rank takes the same branch.
+
+        branch: "hit", "host" (host tier swap-in), "build" or "skip" (no
+        prefetch). The ranks normally hold identical tables, but a failure on
+        one rank (a commit that ran out of memory, a host tier that skipped a
+        store under memory pressure) can leave them apart, and a rank that finds
+        everything while a peer builds would leave the peer waiting in the
+        exchange. When the branches or the plans to build differ, sharing stops
+        on every rank (each sees the same answers) and each continues alone.
+        """
+        work = [
+            (key, None if needs is None else sorted(needs[key]))
+            for key in (missing or {})
+        ]
+        mine = (branch, hashlib.sha256(repr(work).encode()).hexdigest()[:16])
+        everyone = [("", "")] * torch.distributed.get_world_size(self._share_group)
+        try:
+            torch.distributed.all_gather_object(everyone, mine, group=self._share_group)
+        except Exception as exc:
+            self._stop_sharing(f"agreeing on the build: {type(exc).__name__}: {exc}")
+            raise
+        if len(set(everyone)) > 1:
+            self._stop_sharing(
+                "the ranks hold different AdaLN tables ("
+                + ", ".join(f"rank {r}: {b}" for r, (b, _) in enumerate(everyone))
+                + "), so each builds alone"
+            )
+
+    def _stop_sharing(self, why: str) -> None:
+        """Build alone from now on, after the shared build's group failed or the ranks diverged.
+
+        A peer that is still in a collective of this group gives up at the
+        group's timeout and stops sharing too, so the ranks agree again with
+        every rank building alone; the request that hit the failure fails.
+        """
+        if self._share_group is None:
+            return
+        logger.error(
+            "MiniMax H3 AdaLN shared build stopped (%s); every later build is local",
+            why,
+        )
+        comm, self._share_comm = self._share_comm, None
+        self._share_connect = None
+        self._share_group = None
+        if comm is not None:
+            try:
+                comm.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _prepare_rdma(world: int) -> tuple[str | None, str]:
+        """(collectives library, "") when this rank can run the spark_rdma exchange, else (None, why not).
+
+        spark_rdma comes from ulysses_head_pipeline, which a deployment may not
+        ship; then, or on hardware without RoCE, the shared build uses Gloo.
+        Builds before COLLECTIVES_VERSION 2 hang in multi-peer collectives.
+        """
+        import subprocess
+
+        if world not in (2, 4, 8):
+            return None, f"the exchange needs 2, 4 or 8 ranks, not {world}"
+        try:
+            from ulysses_head_pipeline import spark_rdma
+        except Exception as exc:  # absent or broken package: Gloo instead
+            return (
+                None,
+                f"ulysses_head_pipeline.spark_rdma does not import ({type(exc).__name__}: {exc})",
+            )
+        version = getattr(spark_rdma, "COLLECTIVES_VERSION", 1)
+        if version < _RDMA_COLLECTIVES_VERSION:
+            return None, (
+                f"ulysses_head_pipeline.spark_rdma collectives version {version}, "
+                f"need {_RDMA_COLLECTIVES_VERSION}"
+            )
+        try:
+            from ulysses_head_pipeline.spark_rdma.transport import rdma_devices
+
+            if not rdma_devices():
+                return None, "no active RoCE device"
+        except OSError as exc:
+            return None, f"no RoCE device ({type(exc).__name__}: {exc})"
+        # The native collectives are compiled with nvcc once per source revision;
+        # keep them in a persistent cache when the process has one.
+        directory = os.environ.get("SPARK_RDMA_BUILD_DIR") or (
+            os.path.join(os.environ["XDG_CACHE_HOME"], "spark_rdma")
+            if os.environ.get("XDG_CACHE_HOME")
+            else None
+        )
+        try:
+            return str(spark_rdma.build_collectives(directory)), ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f"collectives build failed ({type(exc).__name__}: {exc})"
 
     def _direct_build(self, device: torch.device) -> bool:
         """Whether the online build reads with O_DIRECT (ONLINE=direct or direct-entry)."""
@@ -809,16 +1085,17 @@ class MiniMaxH3AdalnCache(nn.Module):
     def load(self, device: torch.device) -> MiniMaxH3AdalnCache:
         """Load the sidecar or set up the online build, decided alike on every rank; returns the cache to use.
 
-        A startup preflight: each rank tries its own copy of the sidecar. One
-        all_gather over the world group's Gloo group gives every rank the same
-        facts, so every rank takes the same decision (the sidecar on all ranks
-        or on none) and the collectives that follow are entered by all. The
-        online build is the sidecar's fallback, at startup only: a missing,
-        mismatched or corrupt sidecar on any rank is not served, and every rank
-        builds online instead, with a warning naming each rank's problem and
-        how to export a sidecar; without a checkpoint to build from that is an
-        error. A sidecar that loads drops the fallback: a plan it does not hold
-        is an error.
+        A startup preflight: each rank tries its own copy of the sidecar and,
+        when the direct build is to be shared, whether spark_rdma can run here.
+        One all_gather over the world group's Gloo group gives every rank the
+        same facts, so every rank takes the same decisions (the sidecar on all
+        ranks or on none; whether the build is shared, and over what) and the
+        collectives that follow are entered by all. The online build is the
+        sidecar's fallback, at startup only: a missing, mismatched or corrupt
+        sidecar on any rank is not served, and every rank builds online
+        instead, with a warning naming each rank's problem and how to export a
+        sidecar; without a checkpoint to build from that is an error. A sidecar
+        that loads drops the fallback: a plan it does not hold is an error.
 
         Every rank must load the same sidecar (compared by its header digest).
         The online fallback uses the layout SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE
@@ -851,6 +1128,20 @@ class MiniMaxH3AdalnCache(nn.Module):
             if sidecar == "" and digest != before:
                 # Replaced while it loaded: the table may come from either file.
                 sidecar = "the sidecar file changed while it was loading"
+        can_build = (
+            options is not None
+            and self.weight_files is not None
+            and self._direct_build(device)
+        )
+        library, rdma = None, None
+        if (
+            can_build
+            and options.share in (MiniMaxH3AdalnShare.AUTO, MiniMaxH3AdalnShare.RDMA)
+            and world > 1
+            and dp == 1
+            and tp == 1
+        ):
+            library, rdma = self._prepare_rdma(world)
         settings: dict = {}
         if options is not None:
             try:
@@ -862,17 +1153,27 @@ class MiniMaxH3AdalnCache(nn.Module):
                 "errors": errors,
                 "sidecar": sidecar,
                 "digest": digest,
+                "rdma": rdma,
                 "settings": settings,
             }
         )
-        plan = _adaln_preflight(everyone, sidecar_configured=configured)
+        plan = _adaln_preflight(
+            everyone,
+            share=options.share if options is not None else MiniMaxH3AdalnShare.OFF,
+            world=world,
+            dp=dp,
+            tp=tp,
+            sidecar_configured=self.path is not None,
+            can_build=can_build,
+        )
         if _world_rank() == 0:
             logger.info(
-                "MiniMax H3 AdaLN startup (%d ranks, dp %d, tp %d; ONLINE=%s): %s",
+                "MiniMax H3 AdaLN startup (%d ranks, dp %d, tp %d; ONLINE=%s, SHARE=%s): %s",
                 world,
                 dp,
                 tp,
                 options.online.value,
+                options.share.value,
                 plan.describe(self.path),
             )
         # Agreed alike from here on: every rank runs the same settings.
@@ -925,12 +1226,23 @@ class MiniMaxH3AdalnCache(nn.Module):
             arch, arguments = self._arguments
             agreed = MiniMaxH3AdalnEntryCache if options.entry else MiniMaxH3AdalnCache
             cache = agreed(arch, **arguments)
-        cache._load_online(device)
+        cache._load_online(
+            device,
+            transport=plan.transport,
+            library=library,
+            gloo_fallback=options.share is MiniMaxH3AdalnShare.AUTO,
+        )
         return cache
 
     def _startup_settings(self, options, limits) -> dict:
         """The settings every rank's collectives depend on; they must agree across ranks."""
         from sglang.multimodal_gen import envs
+
+        def number(name: str) -> int:
+            try:
+                return getattr(envs, name)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from None
 
         return {
             "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT set": bool(
@@ -940,6 +1252,19 @@ class MiniMaxH3AdalnCache(nn.Module):
             "AdaLN GPU plans x plan width": limits,
             "AdaLN host tier bytes": self._arguments[1]["host_cache_bytes"],
             "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": options.online.value,
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": options.share.value,
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB": max(
+                1, number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB")
+            ),
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB": max(
+                1, number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB")
+            ),
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT": number(
+                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT"
+            ),
+            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB": max(
+                0, number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB")
+            ),
         }
 
     def _probe_sidecar(self, device: torch.device) -> str:
@@ -965,9 +1290,16 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._slots.clear()
         self._free_slots = list(range(self.max_plans))
 
-    def _load_online(self, device: torch.device) -> None:
-        # Local allocations first, agreed by every rank before the host tier's
-        # size agreement below.
+    def _load_online(
+        self,
+        device: torch.device,
+        *,
+        transport: str | None = None,
+        library: str | None = None,
+        gloo_fallback: bool = False,
+    ) -> None:
+        # Local allocations first, agreed by every rank before the collectives
+        # below (the host tier's size agreement, the shared build's group).
         problem = None
         try:
             self._allocate(device)
@@ -994,6 +1326,34 @@ class MiniMaxH3AdalnCache(nn.Module):
                 "MiniMax H3 AdaLN online build: direct I/O with %.0f MiB pinned staging",
                 self._reader.pinned_bytes / 2**20,
             )
+            if transport is not None:
+                problem = None
+                try:
+                    self._open_share(device, transport, library)
+                except Exception as exc:
+                    problem = exc
+                failed = _world_problems(problem) if gloo_fallback else []
+                if transport == "rdma" and failed:
+                    # SHARE=auto: connecting can still fail after the probe (a port
+                    # in use by another server); every rank moves to Gloo alike.
+                    comm, self._share_comm = self._share_comm, None
+                    self._share_connect, self._share_group = None, None
+                    if comm is not None:
+                        try:
+                            comm.close()
+                        except Exception:
+                            pass
+                    logger.warning(
+                        "MiniMax H3 AdaLN shared build: spark_rdma could not connect "
+                        "(%s); layers go over Gloo",
+                        "; ".join(failed[:3]),
+                    )
+                    transport, problem = "gloo", None
+                    try:
+                        self._open_share(device, transport, None)
+                    except Exception as exc:
+                        problem = exc
+                _agree_world(problem, f"setting up the shared build over {transport}")
 
     def _load_plan_sidecar(self, device: torch.device) -> None:
         if not os.path.isfile(self.path):
@@ -1317,6 +1677,15 @@ class MiniMaxH3AdalnCache(nn.Module):
         needs = self._plan_needs(keys, step_combos, wanted)
         missing = self._missing_plans(wanted, needs)
         group_key = tuple(wanted)
+        if self._share_group is not None:
+            host = (
+                bool(missing)
+                and self._host_tier is not None
+                and self._host_tier.has_all(missing)
+            )
+            self._agree_branch(
+                "hit" if not missing else "host" if host else "build", missing, needs
+            )
         if not missing:
             # A pure hit is still a use: without the touch, a hot schedule
             # keeps its build-time LRU stamp and gets evicted first.
@@ -1352,7 +1721,9 @@ class MiniMaxH3AdalnCache(nn.Module):
                 return wanted
 
         device = self.plan_lengths.device
-        pending_slots, slots, writes = self._prepare_slots(
+        shared = self._reader is not None and self._share_group is not None
+        pending_slots, slots, writes, publication = self._prepare_shared(
+            shared,
             wanted=wanted,
             missing=missing,
             embed=embed,
@@ -1381,6 +1752,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                         tp_rank=tp_rank,
                         device=device,
                         after=after,
+                        shared=shared,
                         writes=writes,
                     )
                     torch.cuda.current_stream(device).wait_event(done)
@@ -1401,6 +1773,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             assignments=pending_slots,
             slots=slots,
             writes=writes,
+            publication=publication,
         )
         if report is not None:
             logger.info(
@@ -1410,6 +1783,42 @@ class MiniMaxH3AdalnCache(nn.Module):
                 self._describe_build(report),
             )
         return wanted
+
+    def _prepare_shared(self, shared: bool, **kwargs):
+        """_prepare_slots plus, for a shared build, its publication and every rank's agreement that both worked.
+
+        Returns _prepare_slots' result and the prepared publication (None: _commit prepares it).
+        """
+        if not shared:
+            return (*self._prepare_slots(**kwargs), None)
+        prepared, problem, payload, publication = None, None, "", None
+        try:
+            prepared = self._prepare_slots(**kwargs)
+            _, slots, writes = prepared
+            # Allocated now, so a rank that cannot publish says so before any
+            # rank exchanges and commits.
+            publication = self._prepare_publication(writes)
+            # The logical work list: which plans, and for the entry layout which
+            # (timestep, token type) pairs, in request order. Ranks that differ
+            # here (after a divergence) would exchange mismatched rows.
+            logical = [
+                (
+                    key,
+                    length,
+                    sorted((j, k) for j, k, _ in (writes or {}).get(slot, ())),
+                )
+                for key, (slot, length, _) in zip(kwargs["missing"], slots)
+            ]
+            payload = hashlib.sha256(repr(logical).encode()).hexdigest()[:16]
+        except Exception as exc:  # agreed below, so no rank enters the exchange alone
+            problem = exc
+        try:
+            self._agree(problem, "preparing the build", payload=payload)
+        except BaseException:
+            if prepared is not None:
+                self._release(prepared[0], prepared[2])
+            raise
+        return (*prepared, publication)
 
     def _prepare_slots(
         self,
@@ -1522,11 +1931,14 @@ class MiniMaxH3AdalnCache(nn.Module):
 
     @staticmethod
     def _describe_build(report: dict) -> str:
-        return (
+        text = (
             f"projected {report['layers']} layers, read {report['read']}; "
             f"{report['gemms']} GEMM(s) per layer"
             f"{' (batched, checked bit-exact)' if report['batched'] else ''}"
         )
+        if report.get("exchange"):
+            text += f"; {report['exchange']}"
+        return text
 
     # -- direct-I/O build pipeline ---------------------------------------------------------------
 
@@ -1538,6 +1950,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         tp_rank: int,
         device: torch.device,
         after: torch.cuda.Event | None,
+        shared: bool = False,
         writes=None,
     ) -> tuple[torch.cuda.Event, dict]:
         """_project_plans_from_checkpoint as a two-stage pipeline.
@@ -1557,12 +1970,27 @@ class MiniMaxH3AdalnCache(nn.Module):
         if after is not None:
             compute.wait_event(after)
 
+        # Shared build: layers go round-robin to ranks 1..N-1 and every layer
+        # is then broadcast, so rank 0 (the single-copy text encoder, busy on
+        # its own drive) reads no weights. GEMM shapes are unchanged, so each
+        # layer's rows are the bits the local build would produce.
         count = self.num_layers + 1  # every block, then the final layer
-        mine = list(range(count))
+        group = self._share_group if shared else None
+        owners: list[int] | None = None
+        if group is not None:
+            world = torch.distributed.get_world_size(group)
+            rank = torch.distributed.get_rank(group)
+            builders = list(range(1, world))
+            owners = [builders[i % len(builders)] for i in range(count)]
+            mine = [i for i in range(count) if owners[i] == rank]
+        else:
+            mine = list(range(count))
 
         layers: list[tuple[TensorExtent, TensorExtent, int | None]] = []
         jobs: list = []
         batched = self._batched_ok is not False
+        problem = None
+        prepared = None
         try:
             if self._weight_index is None:
                 self._weight_index = index_safetensors(list(self.weight_files))
@@ -1594,20 +2022,23 @@ class MiniMaxH3AdalnCache(nn.Module):
                 )
             )
 
-            weight_bytes = max(layers[i][0].nbytes for i in mine)
-            bias_bytes = max(layers[i][1].nbytes for i in mine)
-            # Written by the reader's copy stream, so allocated from its pool:
-            # no block another stream still uses (the main thread keeps
-            # freeing while a prefetch runs) is handed out under the copies.
-            with torch.cuda.stream(reader.stream):
-                weights = [
-                    torch.empty(weight_bytes, dtype=torch.uint8, device=device)
-                    for _ in range(2)
-                ]
-                biases = [
-                    torch.empty(bias_bytes, dtype=torch.uint8, device=device)
-                    for _ in range(2)
-                ]
+            weights: list[torch.Tensor] = []
+            biases: list[torch.Tensor] = []
+            if mine:
+                weight_bytes = max(layers[i][0].nbytes for i in mine)
+                bias_bytes = max(layers[i][1].nbytes for i in mine)
+                # Written by the reader's copy stream, so allocated from its pool:
+                # no block another stream still uses (the main thread keeps
+                # freeing while a prefetch runs) is handed out under the copies.
+                with torch.cuda.stream(reader.stream):
+                    weights = [
+                        torch.empty(weight_bytes, dtype=torch.uint8, device=device)
+                        for _ in range(2)
+                    ]
+                    biases = [
+                        torch.empty(bias_bytes, dtype=torch.uint8, device=device)
+                        for _ in range(2)
+                    ]
             for buffer in weights + biases:
                 buffer.record_stream(compute)
                 buffer.record_stream(reader.stream)
@@ -1650,7 +2081,8 @@ class MiniMaxH3AdalnCache(nn.Module):
                 return tensor.float() if self.precision == "fp32" else tensor
 
             checked = False
-            ready = load(mine[0], 0)
+            if mine:
+                ready = load(mine[0], 0)
             for order, position in enumerate(mine):
                 weight_extent, bias_extent, layer = layers[position]
                 buffer = order % 2
@@ -1684,12 +2116,23 @@ class MiniMaxH3AdalnCache(nn.Module):
                     consumed[buffer] = event
                 if order + 1 < len(mine):
                     ready = load(mine[order + 1], (order + 1) % 2)
-        except Exception:
+            if group is not None:
+                # Before the agreement below, so a rank that cannot allocate the
+                # exchange's buffers says so there (see _prepare_exchange).
+                with torch.cuda.stream(compute):
+                    prepared = self._prepare_exchange(layers, slots, device, writes)
+        except Exception as exc:
             # Queued reads and projections may still write into slots and
             # staging the caller is about to hand back.
             _drain(compute)
             _drain(reader.stream)
-            raise
+            if group is None:
+                raise
+            problem = exc  # agreed below, before any rank enters the exchange
+        exchange = None
+        if group is not None:
+            self._agree(problem, "projecting this rank's layers", stream=compute)
+            exchange = self._exchange_layers(layers, owners, compute, prepared)
         try:
             done = torch.cuda.Event()
             done.record(compute)
@@ -1701,9 +2144,217 @@ class MiniMaxH3AdalnCache(nn.Module):
             "read": reader.stats.describe(),
             "gemms": len(jobs),
             "batched": batched and any(len(job) > 1 for job in jobs),
-            "layers": count,
+            "layers": f"{len(mine)} of {count}",
+            "exchange": exchange,
         }
         return done, report
+
+    def _exchange_views(self, slots, device, writes):
+        """How one layer of this build travels: (spec, read, write, label).
+
+        spec(layer) gives the moved rows' (shape, dtype); read(layer, out)
+        gathers them on the builder's GPU into the bytes out; write(layer,
+        data) stores them on the others. Here: the plan slab's slots. Every
+        rank assigns identical slots, having served identical requests.
+        """
+        index = torch.tensor(
+            [slot for slot, _, _ in slots], dtype=torch.int64, device=device
+        )
+        width = max(length for _, length, _ in slots)
+
+        def spec(layer):
+            columns = self.final_width if layer is None else self.block_width
+            return (len(slots), width, columns), self.block_params.dtype
+
+        def read(layer, out):
+            shape, dtype = spec(layer)
+            table = (
+                self.final_params[:, :width]
+                if layer is None
+                else self.block_params[:, :width, layer]
+            )
+            torch.index_select(table, 0, index, out=out.view(dtype).view(shape))
+
+        def write(layer, data):
+            if layer is None:
+                self.final_params[index, :width] = data
+            else:
+                self.block_params[index, :width, layer] = data
+
+        return spec, read, write, ""
+
+    def _prepare_exchange(self, layers, slots, device, writes):
+        """What the layer exchange allocates, set up before the ranks agree to start it.
+
+        The rows' views and one device buffer that holds any layer (for
+        spark_rdma a whole number of broadcast pieces), reused layer after
+        layer: every copy through it runs on the compute stream, in order. A
+        rank that cannot allocate them says so in the agreement instead of
+        failing alone inside the exchange, where its peers would wait for it.
+        """
+        spec, read, write, label = self._exchange_views(slots, device, writes)
+        sizes = []
+        for _, _, layer in layers:
+            shape, dtype = spec(layer)
+            elements = 1
+            for extent in shape:
+                elements *= extent
+            sizes.append(elements * dtype.itemsize)
+        # The same choice on every rank: the sizes follow from the agreed plans.
+        rdma = self._share_connect is not None and sum(sizes) >= self._share_rdma_min
+        largest = max(sizes, default=0)
+        if rdma:
+            largest = -(-largest // self._share_chunk) * self._share_chunk
+        buffer = torch.empty(largest, dtype=torch.uint8, device=device)
+        return spec, read, write, label, sizes, buffer, rdma
+
+    def _exchange_layers(
+        self,
+        layers: list[tuple[TensorExtent, TensorExtent, int | None]],
+        owners: list[int],
+        compute: torch.cuda.Stream,
+        prepared,
+    ) -> str:
+        """Broadcast every layer's freshly built rows from the rank that built it.
+
+        Any failure here (a reconnect, a broadcast, the closing barrier) may
+        leave peers inside a collective of the group, so this rank stops
+        sharing for good after draining its queued copies (see _stop_sharing).
+        """
+        spec, read, write, label, sizes, buffer, rdma = prepared
+        began = time.perf_counter()
+        connected = ""
+        try:
+            compute.synchronize()  # this rank's layers are in the table
+            if rdma:
+                if self._share_comm is None:  # closed after the previous build
+                    self._share_comm = self._share_connect()
+                    connected = f", reconnected in {time.perf_counter() - began:.2f} s"
+                self._broadcast_rdma(
+                    layers, owners, sizes, spec, read, write, compute, buffer
+                )
+                self._close_share_comm(agreed=True)
+                how = "spark_rdma"
+            else:
+                self._broadcast_gloo(
+                    layers, owners, sizes, spec, read, write, compute, buffer
+                )
+                how = "Gloo"
+                if self._share_connect is not None:
+                    how += (
+                        f" (under the {self._share_rdma_min >> 20} MiB spark_rdma "
+                        "threshold)"
+                    )
+                    # Still open since load: closed as after any build, so no
+                    # progress thread polls while denoising.
+                    self._close_share_comm(agreed=True)
+        except BaseException as exc:
+            _drain(compute)
+            self._stop_sharing(f"layer exchange: {type(exc).__name__}: {exc}")
+            raise
+        seconds = time.perf_counter() - began
+        return (
+            f"{len(layers)} layers ({sum(sizes) / 2**30:.2f} GiB{label}) "
+            f"exchanged over {how} in {seconds:.2f} s{connected}"
+        )
+
+    def _close_share_comm(self, *, agreed: bool) -> None:
+        """Close the RDMA communicator after a build: its progress threads stop, its staging unpins.
+
+        After a completed exchange every rank first passes the Gloo group, so no
+        rank tears down queue pairs a peer is still using. After a failure the
+        close is local (peers may never arrive); the next build runs locally.
+        """
+        comm = self._share_comm
+        if comm is None:
+            return
+        if agreed:
+            torch.distributed.barrier(group=self._share_group)
+        self._share_comm = None
+        comm.close()
+
+    def _broadcast_rdma(
+        self, layers, owners, sizes, spec, read, write, compute, buffer
+    ) -> None:
+        """spark_rdma broadcasts, all stream-ordered on the compute stream.
+
+        The builder gathers a layer's rows into the exchange buffer, the buffer
+        is broadcast in place in fixed-size pieces (the communicator's prepared
+        count; the tail piece carries padding), and the others scatter it into
+        their table. One host wait at the end surfaces transport errors.
+        """
+        comm = self._share_comm
+        chunk = comm.logical_elements
+        if buffer.numel() % chunk:
+            raise RuntimeError(
+                f"MiniMax H3 AdaLN exchange buffer of {buffer.numel()} bytes is not "
+                f"a whole number of {chunk}-byte broadcasts"
+            )
+        with torch.cuda.stream(compute):
+            for position, (_, _, layer) in enumerate(layers):
+                nbytes = sizes[position]
+                if nbytes == 0:
+                    continue
+                src = owners[position]
+                if comm.rank == src:
+                    read(layer, buffer[:nbytes])
+                for offset in range(0, nbytes, chunk):
+                    piece = buffer[offset : offset + chunk]
+                    comm.broadcast(piece, piece, root=src)
+                if comm.rank != src:
+                    shape, dtype = spec(layer)
+                    write(layer, buffer[:nbytes].view(dtype).view(shape))
+        comm.wait()
+        compute.synchronize()
+
+    def _broadcast_gloo(
+        self, layers, owners, sizes, spec, read, write, compute, buffer
+    ) -> None:
+        """Gloo broadcasts of CPU tensors through the reader's pinned staging.
+
+        A layer goes in pieces of one staging buffer (a layer can be larger
+        than one): the builder copies a piece D2H, broadcasts it, the others
+        copy it H2D into the exchange buffer and store the layer once it is
+        complete. The two staging buffers alternate, so a piece's H2D overlaps
+        the next broadcast.
+        """
+        group = self._share_group
+        rank = torch.distributed.get_rank(group)
+        staging = self._reader.staging_buffers()
+        piece_bytes = min(buffer.numel() for buffer in staging)
+        pending: list[torch.cuda.Event | None] = [None] * len(staging)
+        step = 0
+        for position, (_, _, layer) in enumerate(layers):
+            nbytes = sizes[position]
+            if nbytes == 0:
+                continue
+            src = owners[position]
+            rows = buffer[:nbytes]
+            if rank == src:
+                with torch.cuda.stream(compute):
+                    read(layer, rows)
+            for start in range(0, nbytes, piece_bytes):
+                count = min(piece_bytes, nbytes - start)
+                which = step % len(staging)
+                step += 1
+                if pending[which] is not None:
+                    pending[which].synchronize()  # the previous H2D out of it is done
+                view = staging[which][:count]
+                if rank == src:
+                    with torch.cuda.stream(compute):
+                        view.copy_(rows[start : start + count], non_blocking=True)
+                    compute.synchronize()
+                torch.distributed.broadcast(view, src=src, group=group)
+                if rank != src:
+                    with torch.cuda.stream(compute):
+                        rows[start : start + count].copy_(view, non_blocking=True)
+                        event = torch.cuda.Event()
+                        event.record(compute)
+                        pending[which] = event
+            if rank != src:
+                shape, dtype = spec(layer)
+                with torch.cuda.stream(compute):
+                    write(layer, rows.view(dtype).view(shape))
 
     @staticmethod
     def _project(
@@ -1810,22 +2461,42 @@ class MiniMaxH3AdalnCache(nn.Module):
             and max(t.numel() for t in wanted.values()) <= self.max_plan_width
             and not (self._host_tier is not None and self._host_tier.has_all(missing))
         )
+        if self._share_group is not None:
+            try:
+                if startable:
+                    self._agree_branch("build", missing, needs)
+                else:
+                    self._agree_branch("skip")
+            except Exception as exc:
+                logger.warning("MiniMax H3 AdaLN prefetch not started: %s", exc)
+                return False
         if not startable:
             return False
         device = self.plan_lengths.device
-        assignments, slots, writes = self._prepare_slots(
-            wanted=wanted,
-            missing=missing,
-            embed=embed,
-            device=device,
-            needs=needs,
-        )
+        shared = self._share_group is not None
+        try:
+            assignments, slots, writes, publication = self._prepare_shared(
+                shared,
+                wanted=wanted,
+                missing=missing,
+                embed=embed,
+                device=device,
+                needs=needs,
+            )
+        except Exception as exc:
+            if not shared:
+                raise
+            # Every rank declines alike; denoising builds (and agrees) again.
+            logger.warning("MiniMax H3 AdaLN prefetch not started: %s", exc)
+            return False
         try:
             pending = self._start_pending(
-                wanted, missing, assignments, slots, writes, device
+                wanted, missing, assignments, slots, writes, shared, publication, device
             )
         except BaseException:
             self._release(assignments, writes)
+            if shared:  # its peers' builds wait for this rank's; they time out
+                self._stop_sharing("the prefetch could not start")
             raise
         self._pending = pending
         logger.info(
@@ -1835,7 +2506,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         return True
 
     def _start_pending(
-        self, wanted, missing, assignments, slots, writes, device
+        self, wanted, missing, assignments, slots, writes, shared, publication, device
     ) -> _PendingBuild:
         """The background build of start_build's reserved slots, started."""
         after = torch.cuda.Event()
@@ -1848,6 +2519,8 @@ class MiniMaxH3AdalnCache(nn.Module):
             numerics=_numerics_state(),
             started=time.perf_counter(),
             writes=writes,
+            shared=shared,
+            publication=publication,
         )
 
         def run() -> None:
@@ -1860,6 +2533,7 @@ class MiniMaxH3AdalnCache(nn.Module):
                     tp_rank=0,
                     device=device,
                     after=after,
+                    shared=shared,
                     writes=writes,
                 )
                 pending.done.synchronize()
@@ -1894,11 +2568,18 @@ class MiniMaxH3AdalnCache(nn.Module):
             pending.error = RuntimeError(
                 "GEMM numerics switches changed between request start and denoising"
             )
-        publication = None
-        if pending.error is None:
+        publication = pending.publication
+        if pending.error is None and publication is None:
             try:
                 publication = self._prepare_publication(pending.writes)
-            except Exception as exc:  # dropped below, like a failed build
+            except Exception as exc:  # agreed below for a shared build
+                pending.error = exc
+        if pending.shared:
+            # Commit or drop on every rank alike: a rank that keeps a build its
+            # peers dropped would disagree with them on what is missing.
+            try:
+                self._agree(pending.error, "the prefetched build")
+            except RuntimeError as exc:
                 pending.error = exc
         if pending.error is not None:
             # Lengths never flipped, so the slots stayed invisible.
@@ -2500,6 +3181,42 @@ class MiniMaxH3AdalnEntryCache(MiniMaxH3AdalnCache):
         # writes do not cast, so round to the table dtype as a slice copy would.
         rows = out.reshape(-1, self.entry_width).index_select(0, src)
         self.entry_params[dst, layer] = rows.to(self.entry_params.dtype)
+
+    def _exchange_views(self, slots, device, writes):
+        """As the plan slab's exchange, but each layer moves only the new entries' rows."""
+        # In the request's plan order, then (timestep, token type): the same on
+        # every rank, whatever physical rows each one's free list handed out.
+        rows = [
+            row
+            for slot, _, _ in slots
+            for _, _, row in sorted((writes or {}).get(slot, ()))
+        ]
+        rows_index = torch.tensor(rows, dtype=torch.int64, device=device)
+        final_index = torch.tensor(
+            [slot for slot, _, _ in slots], dtype=torch.int64, device=device
+        )
+        width = max(length for _, length, _ in slots)
+
+        def spec(layer):
+            if layer is None:
+                return (len(slots), width, self.final_width), self.final_params.dtype
+            return (len(rows), self.entry_width), self.entry_params.dtype
+
+        def read(layer, out):
+            shape, dtype = spec(layer)
+            if layer is None:
+                table, index = self.final_params[:, :width], final_index
+            else:
+                table, index = self.entry_params[:, layer], rows_index
+            torch.index_select(table, 0, index, out=out.view(dtype).view(shape))
+
+        def write(layer, data):
+            if layer is None:
+                self.final_params[final_index, :width] = data
+            else:
+                self.entry_params[rows_index, layer] = data
+
+        return spec, read, write, f", {len(rows)} entries"
 
     # -- lookup ----------------------------------------------------------------------------------
 
