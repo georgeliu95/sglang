@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     SGLANG_H3_NCCL_FREE: bool = False
     SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
     SGLANG_H3_SPARK_GATHER_SLICE_MIB: int = 8
+    SGLANG_H3_BLOCK_EPILOGUE_FUSION: bool = False
     SGLANG_H3_VAE_TILE_FP16: str | None = None
     SGLANG_H3_TEXT_ENCODER_PP: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT: str | None = None
@@ -413,6 +414,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_H3_SPARK_GATHER_SLICE_MIB": _lazy_int(
         "SGLANG_H3_SPARK_GATHER_SLICE_MIB", 8
     ),
+    # MiniMax H3 DiT block, token-FP8 path: the attention's gated residual and
+    # the MLP's RMSNorm + AdaLN + per-token FP8 quantization run as one kernel,
+    # each block's MLP gated residual also produces the next block's attention
+    # input in one kernel, and the attention's RMSNorm skips the BF16 rows when
+    # the attention reads only their shape (no VDN hybrid branch, no gate
+    # compression). Outputs are byte-identical.
+    "SGLANG_H3_BLOCK_EPILOGUE_FUSION": _lazy_bool("SGLANG_H3_BLOCK_EPILOGUE_FUSION"),
     # MiniMax H3 video VAE tiled decode: keep and gather the decoded tiles as
     # fp16 (each rounded once after the decoder's fp32 output projection) and
     # blend them in fp32 after the gather. Half the tile memory and AllGather

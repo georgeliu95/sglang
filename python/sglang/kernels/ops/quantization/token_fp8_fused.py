@@ -26,6 +26,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from sglang.kernels.numerics import round_bf16_to_fp32
+
 FP8_MAX = 448.0
 
 
@@ -84,6 +86,52 @@ def _rmsnorm_indexed_scale_shift_fp8_kernel(
     if STORE_Y:
         tl.store(y_ptr + row * DIM + cols, yb, mask=mask)
     q, s = _quantize_row(yb, mask)
+    tl.store(q_ptr + row * DIM + cols, q, mask=mask)
+    tl.store(s_ptr + row, s)
+
+
+@triton.jit
+def _gate_rmsnorm_indexed_scale_shift_fp8_kernel(
+    r_ptr,
+    q_ptr,
+    s_ptr,
+    x_ptr,
+    g_ptr,
+    o_ptr,
+    w_ptr,
+    scale_ptr,
+    shift_ptr,
+    idx_ptr,
+    gate_row_stride,
+    mod_row_stride,
+    idx_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    # The layout of _rmsnorm_indexed_scale_shift_fp8_kernel (8 contiguous per thread), so the sum of squares
+    # reduces in the same order.
+    cols = tl.max_contiguous(tl.arange(0, BLOCK_SIZE_DIM), 8)
+    mask = cols < DIM
+    index = tl.load(idx_ptr + row * idx_stride)
+
+    # _indexed_gate_bf16_kernel: residual + bf16(gate[idx] * other), stored as BF16.
+    x = tl.load(x_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(g_ptr + index * gate_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    other = tl.load(o_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    xb = (x + round_bf16_to_fp32(gate * other)).to(tl.bfloat16)
+    tl.store(r_ptr + row * DIM + cols, xb, mask=mask)
+
+    # _rmsnorm_indexed_scale_shift_fp8_kernel on the stored rows.
+    xn = xb.to(tl.float32)
+    rstd = tl.math.rsqrt(tl.sum(xn * xn, axis=0) / DIM + EPS)
+    w = tl.load(w_ptr + cols, mask=mask).to(tl.float32)
+    mod_ptr = index * mod_row_stride + cols
+    scale = tl.load(scale_ptr + mod_ptr, mask=mask).to(tl.float32)
+    shift = tl.load(shift_ptr + mod_ptr, mask=mask).to(tl.float32)
+    y = (xn * rstd * w) * (1.0 + scale) + shift
+    q, s = _quantize_row(y.to(tl.bfloat16), mask)
     tl.store(q_ptr + row * DIM + cols, q, mask=mask)
     tl.store(s_ptr + row, s)
 
@@ -160,6 +208,66 @@ def rmsnorm_indexed_scale_shift_fp8(
     return y, q, s
 
 
+def can_use_gate_rmsnorm_indexed_scale_shift_fp8(
+    x, gate, other, weight, shift, scale, gate_indices, mod_indices
+) -> bool:
+    return (
+        can_use_rmsnorm_indexed_scale_shift_fp8(x, weight, shift, scale, mod_indices)
+        and gate_indices is mod_indices
+        and other.is_cuda
+        and other.dtype == torch.bfloat16
+        and other.shape == x.shape
+        and other.is_contiguous()
+        and gate.is_cuda
+        and gate.dtype == torch.bfloat16
+        and gate.dim() == 2
+        and gate.shape[1] == x.shape[1]
+        and gate.stride(1) == 1
+    )
+
+
+def gate_rmsnorm_indexed_scale_shift_fp8(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    *,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The indexed gated residual ``x + bf16(gate[idx] * other)`` (BF16, written to ``out``, which may be ``x``)
+    and rmsnorm_indexed_scale_shift_fp8 of it, in one pass: (residual rows, e4m3 rows, fp32 per-row scales).
+    Byte-identical to indexed_gate_bf16 followed by rmsnorm_indexed_scale_shift_fp8(keep_bf16=False)."""
+    rows, dim = x.shape
+    r = torch.empty_like(x) if out is None else out
+    q = torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    with torch.get_device_module().device(x.device):
+        _gate_rmsnorm_indexed_scale_shift_fp8_kernel[(rows,)](
+            r,
+            q,
+            s,
+            x,
+            gate,
+            other,
+            weight,
+            scale,
+            shift,
+            indices,
+            gate.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            DIM=dim,
+            EPS=eps,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(dim),
+            num_warps=8,
+        )
+    return r, q, s
+
+
 def can_use_silu_mul_fp8(hidden: torch.Tensor) -> bool:
     return (
         hidden.is_cuda
@@ -184,6 +292,8 @@ def silu_mul_fp8(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 __all__ = [
+    "can_use_gate_rmsnorm_indexed_scale_shift_fp8",
+    "gate_rmsnorm_indexed_scale_shift_fp8",
     "can_use_rmsnorm_indexed_scale_shift_fp8",
     "can_use_silu_mul_fp8",
     "rmsnorm_indexed_scale_shift_fp8",

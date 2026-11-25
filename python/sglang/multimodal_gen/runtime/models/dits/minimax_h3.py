@@ -473,6 +473,107 @@ def _modulate_rmsnorm_token_fp8(
     return y, (q, s)
 
 
+def _tensor_version(x: torch.Tensor) -> int | None:
+    """The tensor's in-place version counter; None for inference tensors (inference
+    mode keeps none, and nothing between two blocks writes their input there)."""
+    if x.is_inference():
+        return None
+    return x._version
+
+
+class _ChainSlot:
+    """Shared by a model's blocks: the handoff chain of the block-stack pass in progress."""
+
+    __slots__ = ("chain",)
+
+    def __init__(self) -> None:
+        self.chain = None
+
+
+class _BlockChain:
+    """One pass of the block stack (SGLANG_H3_BLOCK_EPILOGUE_FUSION): a block hands
+    the next block its attention input, normalized and quantized in the same kernel
+    as its own MLP gated residual. The next block takes it only when it is called
+    with that very tensor, unmodified, in the same pass. The model publishes the
+    chain through a slot its blocks share, so it holds whatever runs the stack
+    (the model's loop, or cache-dit's CachedBlocks, which calls the blocks with one
+    set of kwargs and may skip them)."""
+
+    __slots__ = ("blocks", "params", "pending")
+
+    def __init__(self, blocks, params) -> None:
+        self.blocks = blocks
+        self.params = params
+        self.pending = None
+
+    def successor(self, index: int):
+        """(next block, its AdaLN parameters) when they are known without computing them."""
+        if index + 1 >= len(self.blocks):
+            return None
+        block = self.blocks[index + 1]
+        if self.params is not None:
+            return block, self.params[index + 1]
+        if block.adaln_proj is None and block._adaln_cache_ref:
+            cache = block._adaln_cache_ref[0]
+            return block, cache.block_for_current_step(block.adaln_layer_index)
+        return None
+
+    def take(self, index: int, x: torch.Tensor, indices: torch.Tensor):
+        pending, self.pending = self.pending, None
+        if (
+            pending is not None
+            and pending[0] == index
+            and pending[1] is x
+            and pending[2] == _tensor_version(x)
+            and pending[3] is indices
+        ):
+            return pending[4]
+        return None
+
+
+def _gate_rmsnorm_token_fp8(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    norm: nn.Module,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    allow_inplace: bool,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None:
+    """_modulate_gate (BF16 table) followed by _modulate_rmsnorm_token_fp8(keep_bf16=False), in one kernel:
+    (residual rows, (e4m3 rows, fp32 row scales)); None where either fast path would not run."""
+    from sglang.kernels.ops.quantization.token_fp8_fused import (
+        can_use_gate_rmsnorm_indexed_scale_shift_fp8,
+        gate_rmsnorm_indexed_scale_shift_fp8,
+    )
+
+    if (
+        residual.dtype != _BF16_DTYPE
+        or norm.weight is None
+        or not residual.is_cuda
+        or not residual.is_contiguous()
+        or not can_use_gate_rmsnorm_indexed_scale_shift_fp8(
+            residual, gate, other, norm.weight, shift, scale, indices, indices
+        )
+    ):
+        return None
+    eps = norm.eps if norm.eps is not None else torch.finfo(residual.dtype).eps
+    x, q, s = gate_rmsnorm_indexed_scale_shift_fp8(
+        residual,
+        gate,
+        other,
+        norm.weight,
+        shift,
+        scale,
+        indices,
+        eps,
+        out=residual if allow_inplace else None,
+    )
+    return x, (q, s)
+
+
 def _modulate_scale_shift(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -1879,9 +1980,24 @@ class MiniMaxH3DiTBlock(nn.Module):
         )
         self.preserve_input_for_cache_dit = False
         self.adaln_layer_index = -1
+        # position in the model's block stack and the model's chain slot
+        self._stack_index = -1
+        self._chain_slot: tuple[_ChainSlot, ...] = ()
         # A tuple prevents nn.Module from registering the shared cache once
         # per layer and duplicating its state_dict paths.
         self._adaln_cache_ref: tuple[MiniMaxH3AdalnCache, ...] = ()
+
+    def _norm1_rows_unread(self) -> bool:
+        """The attention takes its input as token FP8 and reads only the shape of the
+        BF16 rows (no VDN hybrid branch, no gate compression)."""
+        return (
+            envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
+            and not _accepts_mxfp8_input(self.attn.qkv_proj)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and _accepts_token_fp8_input(self.attn.qkv_proj)
+            and self.attn.hybrid is None
+            and self.attn.to_gate_compress is None
+        )
 
     def forward(
         self,
@@ -1915,6 +2031,11 @@ class MiniMaxH3DiTBlock(nn.Module):
             else:
                 raise ValueError("MiniMax H3 AdaLN cache parameters are required")
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = adaln_params
+        chain = (
+            (self._chain_slot[0].chain, self._stack_index)
+            if self._chain_slot and self._chain_slot[0].chain is not None
+            else None
+        )
         # Cache-DiT retains the inputs to its Fn and Mn block ranges. Only the
         # first gated residual writes to that tensor; the second one operates on
         # a block-local buffer.
@@ -1934,16 +2055,38 @@ class MiniMaxH3DiTBlock(nn.Module):
                 )
         else:
             fused_norm = MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            # With x_prequant the attention reads the BF16 rows only in its VDN
+            # hybrid branch and its gate compression; otherwise only their shape
+            # and device, for which the block input stands in.
+            rows_unread = (
+                envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
+                and self.attn.hybrid is None
+                and self.attn.to_gate_compress is None
+            )
+            handed = (
+                chain[0].take(chain[1], x, combined_indices)
+                if chain is not None
+                else None
+            )
             token = (
-                _modulate_rmsnorm_token_fp8(
-                    x, self.norm1, shift_msa, scale_msa, combined_indices, keep_bf16=True
+                (None, handed)
+                if handed is not None and self._norm1_rows_unread()
+                else _modulate_rmsnorm_token_fp8(
+                    x,
+                    self.norm1,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    keep_bf16=not rows_unread,
                 )
                 if fused_norm and _accepts_token_fp8_input(self.attn.qkv_proj)
                 else None
             )
             if token is not None:
-                # bf16 rows kept: the attention reads their shape/device and the hybrid branch reads them.
+                # bf16 rows kept unless unread: the attention reads their shape/device and the hybrid branch reads them.
                 h, h_prequant = token
+                if h is None:
+                    h = x
             else:
                 h = _modulate_rmsnorm_scale_shift(
                     x,
@@ -1965,6 +2108,56 @@ class MiniMaxH3DiTBlock(nn.Module):
             ulysses_active=ulysses_active,
             ring_active=ring_active,
         )
+        gated = (
+            _gate_rmsnorm_token_fp8(
+                residual,
+                gate_msa,
+                h,
+                self.norm2,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                allow_inplace=not self.preserve_input_for_cache_dit,
+            )
+            if envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
+            and not _accepts_mxfp8_input(self.mlp.fc1)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and _accepts_token_fp8_input(self.mlp.fc1)
+            else None
+        )
+        if gated is not None:
+            x, h_token = gated
+            h = self.mlp(h_token)
+            successor = chain[0].successor(chain[1]) if chain is not None else None
+            if successor is not None and successor[0]._norm1_rows_unread():
+                block, params = successor
+                handed = _gate_rmsnorm_token_fp8(
+                    x,
+                    gate_mlp,
+                    h,
+                    block.norm1,
+                    params[0],
+                    params[1],
+                    combined_indices,
+                    allow_inplace=True,
+                )
+                if handed is not None:
+                    x, prequant = handed
+                    chain[0].pending = (
+                        chain[1] + 1,
+                        x,
+                        _tensor_version(x),
+                        combined_indices,
+                        prequant,
+                    )
+                    return x
+            return _modulate_gate(
+                x,
+                gate_mlp,
+                h,
+                combined_indices,
+                dtype=_BF16_DTYPE,
+            )
         x = _modulate_gate(
             residual,
             gate_msa,
@@ -2702,6 +2895,13 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             for index, block in enumerate(self.blocks):
                 block.adaln_layer_index = index
                 block._adaln_cache_ref = (self.adaln_cache,)
+        # The block stack's own order and the slot of its handoff chain, kept
+        # through anything that later wraps `blocks` (cache-dit's CachedBlocks).
+        self._chain_slot = _ChainSlot()
+        self._stack_blocks = tuple(self.blocks)
+        for index, block in enumerate(self.blocks):
+            block._stack_index = index
+            block._chain_slot = (self._chain_slot,)
         # Component overrides disappear when the loader context exits. Preserve
         # only that selection; process-wide overrides are resolved at first use.
         self._component_attention_backend_override = (
@@ -3393,24 +3593,34 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             # (Ulysses) and/or ring-rotates KV across ring ranks; everything
             # else, including the final layer, is row-local. Only the narrow
             # video/audio logits are gathered after the final layer.
-            for index, block in enumerate(self.blocks):
-                hidden = block(
-                    hidden,
-                    adaln_input=adaln_input,
-                    combined_indices=block_combined,
-                    rope_cache=rope_cache,
-                    cu_seqlens=cu_seqlens,
-                    cu_seqlens_host=cu_seqlens_host,
-                    max_seqlen=max_seqlen,
-                    subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
-                    ulysses_active=ulysses_ws > 1,
-                    ring_active=ring_ws > 1,
-                    adaln_params=(
-                        None
-                        if block_adaln_params is None
-                        else block_adaln_params[index]
-                    ),
-                )
+            stack = self._stack_blocks
+            self._chain_slot.chain = (
+                _BlockChain(stack, block_adaln_params)
+                if envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
+                and all(type(block) is MiniMaxH3DiTBlock for block in stack)
+                else None
+            )
+            try:
+                for index, block in enumerate(self.blocks):
+                    hidden = block(
+                        hidden,
+                        adaln_input=adaln_input,
+                        combined_indices=block_combined,
+                        rope_cache=rope_cache,
+                        cu_seqlens=cu_seqlens,
+                        cu_seqlens_host=cu_seqlens_host,
+                        max_seqlen=max_seqlen,
+                        subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                        ulysses_active=ulysses_ws > 1,
+                        ring_active=ring_ws > 1,
+                        adaln_params=(
+                            None
+                            if block_adaln_params is None
+                            else block_adaln_params[index]
+                        ),
+                    )
+            finally:
+                self._chain_slot.chain = None
             if spectrum_on:
                 self._h3_spectrum_record_targets(
                     hidden, audio_pos, infer_out_pos, row_start, row_stop
