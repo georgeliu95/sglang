@@ -492,6 +492,27 @@ def _modulate_rmsnorm_token_fp8(
     return y, (q, s)
 
 
+def _fc1_tensor_key(tensor: torch.Tensor) -> tuple[int, int]:
+    return tensor.data_ptr(), tensor._version
+
+
+def _fc1_rows_reordered(fc1: nn.Module) -> bool:
+    """fc1's weight and weight-scale rows are in swiglu_interleave_order: reordered by _fc1_swiglu_token_fp8 and not
+    written since (a reload, a layerwise-offload restore or any other in-place write brings back the checkpoint order
+    and changes the tensor's address or version)."""
+    keys = getattr(fc1, "_sgl_swiglu_keys", None)
+    return keys is not None and keys == (_fc1_tensor_key(fc1.weight), _fc1_tensor_key(fc1.weight_scale))
+
+
+def _fc1_checkpoint_order(hidden: torch.Tensor) -> torch.Tensor:
+    """A plain fc1 output computed with interleaved rows, back in [gate | up] column order."""
+    from sglang.kernels.ops.gemm import gb10_cute_fp8 as g
+
+    rows = hidden.shape[0]
+    blocks = hidden.view(rows, -1, 2, g.SWIGLU_BLOCK)
+    return torch.cat([blocks[:, :, 0].reshape(rows, -1), blocks[:, :, 1].reshape(rows, -1)], dim=1)
+
+
 def _fc1_swiglu_token_fp8(
     fc1: nn.Module, x: tuple[torch.Tensor, torch.Tensor]
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -504,21 +525,19 @@ def _fc1_swiglu_token_fp8(
 
     values, scales = x
     weight, weight_scale = fc1.weight, fc1.weight_scale
-    reordered = getattr(fc1, "_sgl_swiglu_reordered", False)
+    reordered = _fc1_rows_reordered(fc1)
     if not g.eligible(values, weight, scales, weight_scale, torch.bfloat16):
         if not reordered:
             return None
         hidden, _ = fc1(x)
-        rows = hidden.shape[0]
-        blocks = hidden.view(rows, -1, 2, g.SWIGLU_BLOCK)
-        return silu_mul_fp8(torch.cat([blocks[:, :, 0].reshape(rows, -1), blocks[:, :, 1].reshape(rows, -1)], dim=1))
+        return silu_mul_fp8(_fc1_checkpoint_order(hidden))
     if not reordered:
         order = g.swiglu_interleave_order(weight.shape[1], weight.device)
         rows_view = weight.T  # [N, K], the contiguous storage
         rows_view.copy_(rows_view[order])
         flat_scale = weight_scale.view(-1)
         flat_scale.copy_(flat_scale[order])
-        fc1._sgl_swiglu_reordered = True
+        fc1._sgl_swiglu_keys = (_fc1_tensor_key(weight), _fc1_tensor_key(weight_scale))
     products, partials = g.fp8_cute_mm_swiglu(values, weight, scales, weight_scale)
     return quantize_rows_by_partials_fp8(products, partials)
 
@@ -1057,7 +1076,7 @@ def _minimax_h3_local_e4m3h(
     head_scale = scale[:, None].expand(heads, -(-total // 512)).contiguous()
     for a, b in segments[1:]:
         tail = impl._dense_segment(q[a:b].unsqueeze(0), k[a:b].unsqueeze(0), v[a:b].unsqueeze(0))[0]
-        data[a:b] = (tail.float() / scale[None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(b - a, -1)
+        data[a:b] = (tail.float() / scale[None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(b - a, -1)
     if segments[-1][1] < total:
         data[segments[-1][1] :].view(torch.uint8).zero_()
     return HeadScaledOperand(data, head_scale)
@@ -1123,12 +1142,14 @@ def _minimax_h3_attention_core_impl(
                 mask=subblock_sparse_query_block_mask,
                 layer_enabled=attention._attention_impl.layer_enabled,
                 kv_stats=kv_stats,
-                output="e4m3h",
+                output="e4m3h" if attention._out_proj_takes_head_scaled() else "bf16",
             )
-            # The out_proj operand itself (E4M3 data and one FP32 scale per 512 tokens x head), encoded where each
-            # head was attended; MiniMaxH3Attention.forward runs the head-scaled GEMM. Valid until the next attention
-            # layer's exchange.
-            return HeadScaledOperand(*out)
+            if isinstance(out, tuple):
+                # The out_proj operand itself (E4M3 data and one FP32 scale per 512 tokens x head), encoded where each
+                # head was attended; MiniMaxH3Attention.forward runs the head-scaled GEMM. Valid until the next
+                # attention layer's exchange.
+                return HeadScaledOperand(*out)
+            return out
     if (
         _GB10_DELIVERY
         and not ulysses_active
@@ -1137,6 +1158,7 @@ def _minimax_h3_attention_core_impl(
         and q.dtype == torch.bfloat16
         and cu_seqlens_host is not None
         and attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
+        and attention._out_proj_takes_head_scaled()
     ):
         # The QKV epilogue's K sums / V abs-max over the joint sequence's live rows (see _qkv_norm_rope_projection).
         operand = _minimax_h3_local_e4m3h(
@@ -1429,6 +1451,7 @@ class MiniMaxH3Attention(nn.Module):
         self.q_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         self.k_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         self._qkv_norm_weights: torch.Tensor | None = None  # [2, head_dim] FP32 for the QKV epilogue
+        self._qkv_norm_weights_key: tuple | None = None
         # cache width covers cos/sin for temporal, height, and width frequencies
         rope_dim = 6 * arch.rope_inv_freq_len
         # Not apply_qk_norm_rope: Q/K are [tokens, heads, head_dim] and the norms
@@ -1775,6 +1798,8 @@ class MiniMaxH3Attention(nn.Module):
             and x_prequant is not None
             and rope_cache is not None
             and not ring_active
+            # A graph would bake in this request's cos/sin tables (built outside the capture).
+            and not torch.cuda.is_current_stream_capturing()
             and self._use_fused_qknorm_rope
             and self._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
             and self.qkv_proj.bias is None
@@ -1802,10 +1827,13 @@ class MiniMaxH3Attention(nn.Module):
         pipeline derives Sage's K group abs-max instead of FlashInfer's pass over K."""
         from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm_qkv_norm_rope
 
-        if self._qkv_norm_weights is None:
+        key = (_fc1_tensor_key(self.q_norm.weight), _fc1_tensor_key(self.k_norm.weight))
+        if self._qkv_norm_weights is None or self._qkv_norm_weights_key != key:
+            # Rebuilt after a weight update (a new address or version of either norm weight).
             self._qkv_norm_weights = torch.stack(
                 [self.q_norm.weight.detach().float(), self.k_norm.weight.detach().float()]
             ).contiguous()
+            self._qkv_norm_weights_key = key
         values, scales = x_prequant
         cos, sin = _norm_rope_tables(rope_cache)
         rows = values.shape[0]
@@ -1828,9 +1856,13 @@ class MiniMaxH3Attention(nn.Module):
             # K sums / V abs-max of the live rows only (H3's padding rows are not zero): the partials of the 128-row
             # tiles below live_rows (a warp's 32 rows need not be contiguous), then the rest of the live rows directly.
             full = live_rows // 128
-            kv = qkv[full * 128 : live_rows, heads * self.head_dim :].view(-1, 2, heads, self.head_dim).float()
-            k_sum = (partials[: full * 4, :, 0].sum(dim=0) + kv[:, 0].sum(dim=0))[None]
-            v_amax = torch.maximum(partials[: full * 4, :, 1].amax(dim=0), kv[:, 1].abs().amax(dim=0))[None]
+            k_sum = partials[: full * 4, :, 0].sum(dim=0)
+            v_amax = partials[: full * 4, :, 1].amax(dim=0)
+            if live_rows > full * 128:
+                kv = qkv[full * 128 : live_rows, heads * self.head_dim :].view(-1, 2, heads, self.head_dim).float()
+                k_sum = k_sum + kv[:, 0].sum(dim=0)
+                v_amax = torch.maximum(v_amax, kv[:, 1].abs().amax(dim=0))
+            k_sum, v_amax = k_sum[None], v_amax[None]
         else:
             k_sum = partials[:, :, 0].sum(dim=0, keepdim=False)[None]
             v_amax = partials[:, :, 1].amax(dim=0)[None]
@@ -1847,6 +1879,18 @@ class MiniMaxH3Attention(nn.Module):
             # The kernel sizes its chunk rows by 128-row tiles; chunks past the shard hold no rows.
             return qkv, (k_sum, v_amax, q_amax, out[3][: rows // 16])
         return qkv, (k_sum, v_amax, q_amax)
+
+    def _out_proj_takes_head_scaled(self) -> bool:
+        """out_proj can run the head-scaled CuTe GEMM on an E4M3 operand: a per-channel FP8 weight without bias or
+        tensor parallelism (the GB10 delivery's); otherwise attention returns BF16 rows."""
+        weight_scale = getattr(self.out_proj, "weight_scale", None)
+        return (
+            self.out_proj.weight.dtype == torch.float8_e4m3fn
+            and weight_scale is not None
+            and weight_scale.numel() == self.out_proj.weight.shape[1]
+            and self.out_proj.bias is None
+            and self.out_proj.tp_size == 1
+        )
 
     def _out_proj_head_scaled(self, operand: HeadScaledOperand) -> torch.Tensor:
         """out_proj on the e4m3h operand: sglang's head-scaled CuTe GEMM with the layer's own per-channel E4M3
@@ -2029,6 +2073,8 @@ class MiniMaxH3MLP(nn.Module):
                 out, _ = self.fc2(token)
                 return out
         hidden, _ = self.fc1(x)
+        if _fc1_rows_reordered(self.fc1):
+            hidden = _fc1_checkpoint_order(hidden)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
