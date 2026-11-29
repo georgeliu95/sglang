@@ -34,6 +34,22 @@ class SubBlockSparseSageAttentionSM120Impl(SubBlockSparseAttentionImpl):
             and not self.causal
         )
 
+    def sparse_attention_e4m3(self, q, k, v, *, sparse_query_block_mask, out_e4m3) -> torch.Tensor:
+        """The direct path with the attention epilogue writing E4M3 rows (gb10_sage_cake_attn's out_e4m3 = (table,
+        shard)) instead of BF16; returns the V scales [1, H, 128] the epilogue scaled each head with."""
+        from .subblock_sparse_attn_sm120_sage_a2a import _SparseSageA2ACompute
+
+        qi, ki, vf, qs, ks, vs = load_quantize_sage_qkv_sm120()(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        )
+        _SparseSageA2ACompute(
+            self.schedule, sparse_query_block_mask, self.layer_enabled
+        ).attend_cake(
+            cq=qi, ck=ki, cv=vf, cqs=qs, cks=ks, v_scale=vs, out=None,
+            softmax_scale=self.softmax_scale, out_e4m3=out_e4m3,
+        )
+        return vs
+
     def _sparse_attention(self, q, k, v, sparse_query_block_mask=None, out=None):
         from .subblock_sparse_attn_sm120_sage_a2a import _SparseSageA2ACompute
 

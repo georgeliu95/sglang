@@ -437,7 +437,8 @@ _TOKEN_FP8_FUSION = os.environ.get("SGLANG_H3_TOKEN_FP8_FUSION", "0") == "1"
 
 # The GB10 delivery (SGLANG_H3_GB10_DELIVERY=1) carries the Ulysses exchange of its Sage attention over the Spark RDMA
 # head-group pipeline (ulysses_head_pipeline.hq_sage), which returns the out_proj operand (e4m3h) itself.
-_SPARK_RDMA_ATTENTION = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+_GB10_DELIVERY = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+_SPARK_RDMA_ATTENTION = _GB10_DELIVERY
 # (cos_sin_cache, positions, cos [rows, 48], sin [rows, 48]) of the last request: one H3 request shares one rope cache
 # across layers and steps. Held by identity, not address: a later request's cache can reuse the freed memory.
 _NORM_ROPE_TABLES: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -1007,6 +1008,62 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     )
 
 
+def _minimax_h3_local_e4m3h(
+    attention,
+    q,
+    k,
+    v,
+    cu_seqlens_host: tuple[int, ...],
+    query_block_mask: torch.Tensor | None,
+) -> "HeadScaledOperand | None":
+    """One GPU under the GB10 delivery: the first packed document (H3's joint sequence) through the Sage path with the
+    attention writing E4M3 rows of all heads into the out_proj operand; the short documents after it (H3's padding
+    tail) attended densely and encoded with the same per-head scale. None (BF16 path) when the call does not fit or the
+    attention kernel has no out_e4m3."""
+    import inspect
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+        load_bsa_attn_sm120_blk64_sage_fwd,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn_sm120_sage import (
+        SubBlockSparseSageAttentionSM120Impl,
+    )
+
+    impl = attention._attention_impl
+    if not isinstance(impl, SubBlockSparseSageAttentionSM120Impl) or not impl._sparse_ready(q, k):
+        return None
+    if "out_e4m3" not in inspect.signature(load_bsa_attn_sm120_blk64_sage_fwd()).parameters:
+        return None  # FlashInfer's CAKE kernel: BF16 output only
+    segments = [(a, b) for a, b in zip(cu_seqlens_host[:-1], cu_seqlens_host[1:]) if b > a]
+    shortest = impl.schedule.min_seq_len
+    if (
+        not segments
+        or segments[0][0] != 0
+        or segments[0][1] - segments[0][0] < shortest
+        or any(b - a >= shortest for a, b in segments[1:])
+    ):
+        return None
+    total, heads, dim = q.shape
+    used = segments[0][1]
+    data = torch.empty((total, heads * dim), dtype=torch.float8_e4m3fn, device=q.device)
+    table = torch.tensor([[data.data_ptr()], [heads * dim], [0]], dtype=torch.int64)
+    v_scale = impl.sparse_attention_e4m3(
+        q[:used].unsqueeze(0), k[:used].unsqueeze(0), v[:used].unsqueeze(0),
+        sparse_query_block_mask=query_block_mask, out_e4m3=(table, used),
+    )
+    # The epilogue quantized head h with 448 / (2.25 max_d v_scale[h]); its consumer scale, same IEEE operations as
+    # ulysses_head_pipeline's block scales: (2.25 max_d v_scale[h]) / 448 for every 512-row block.
+    peak = v_scale[0].amax(dim=-1)
+    scale = (peak * torch.full_like(peak, 2.25)) / torch.full_like(peak, 448.0)
+    head_scale = scale[:, None].expand(heads, -(-total // 512)).contiguous()
+    for a, b in segments[1:]:
+        tail = impl._dense_segment(q[a:b].unsqueeze(0), k[a:b].unsqueeze(0), v[a:b].unsqueeze(0))[0]
+        data[a:b] = (tail.float() / scale[None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(b - a, -1)
+    if segments[-1][1] < total:
+        data[segments[-1][1] :].view(torch.uint8).zero_()
+    return HeadScaledOperand(data, head_scale)
+
+
 class HeadScaledOperand(NamedTuple):
     """out_proj input as E4M3 [tokens, heads * 128] with head_scale [heads, ceil(tokens / 512)] FP32."""
 
@@ -1073,6 +1130,20 @@ def _minimax_h3_attention_core_impl(
             # head was attended; MiniMaxH3Attention.forward runs the head-scaled GEMM. Valid until the next attention
             # layer's exchange.
             return HeadScaledOperand(*out)
+    if (
+        _GB10_DELIVERY
+        and not ulysses_active
+        and not ring_active
+        and gate_compress is None
+        and q.dtype == torch.bfloat16
+        and cu_seqlens_host is not None
+        and attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
+    ):
+        operand = _minimax_h3_local_e4m3h(
+            attention, q, k, v, cu_seqlens_host, subblock_sparse_query_block_mask
+        )
+        if operand is not None:
+            return operand
 
     if ulysses_active and not ring_active and gate_compress is None:
         out = _minimax_h3_pipelined_dense_attention(

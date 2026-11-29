@@ -118,12 +118,14 @@ class _SparseSageA2ACompute:
         cqs: torch.Tensor,
         cks: torch.Tensor,
         v_scale: torch.Tensor,
-        out: torch.Tensor,
+        out: torch.Tensor | None,
         softmax_scale: float,
+        out_e4m3: tuple[torch.Tensor, int] | None = None,
     ) -> None:
         """The fused path of __call__ from operands already in CAKE layout (the local Sage quantizer's output:
         Q/K [B, H, S, D] int8, V [B, H, D, ceil(S / 64) * 64] FP8, Q scales [B, H, ceil(S / 128) * 4], K scales
-        [B, H, ceil(S / 64)]), so no NHD round trip and no pack_cake_operands; writes out [B, S, H, D]."""
+        [B, H, ceil(S / 64)]), so no NHD round trip and no pack_cake_operands; writes out [B, S, H, D], or with
+        out_e4m3 = (table, shard) the attention epilogue's E4M3 rows (gb10_sage_cake_attn only; see its out_e4m3)."""
         from .subblock_sparse.sage_a2a_kernels import (
             mixed_row_indices,
             route_prequantized,
@@ -145,11 +147,14 @@ class _SparseSageA2ACompute:
                 index, block_counts = mixed_row_indices(index, self.query_block_mask, num_blocks)
                 topk = num_blocks
         kernel = load_bsa_attn_sm120_blk64_sage_fwd()
-        attn = kernel(
-            cq, ck, cv, cqs, cks, v_scale, index, topk, out=torch.empty_like(cq, dtype=torch.bfloat16),
+        common = dict(
             block_sizes=block_sizes, q2k_block_nums=block_counts, softmax_scale=softmax_scale,
             uniform_block_count=block_counts is None, contiguous_block_indices=False, backend="cake",
         )
+        if out_e4m3 is not None:
+            kernel(cq, ck, cv, cqs, cks, v_scale, index, topk, out_e4m3=out_e4m3, **common)
+            return
+        attn = kernel(cq, ck, cv, cqs, cks, v_scale, index, topk, out=torch.empty_like(cq, dtype=torch.bfloat16), **common)
         write_cake_output(attn, out, seq_len, seq_len)
 
     def __call__(
