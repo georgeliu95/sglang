@@ -105,6 +105,10 @@ class EncodeWhileDecoding:
         from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
 
         height, width = int(frames.shape[-2]), int(frames.shape[-1])
+        if callable(self._audio):
+            # audio decoded alongside the video: resolve
+            # (waveform, sample rate) only now, when the encoder needs it
+            self._audio, self._audio_sample_rate = self._audio()
         os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
         return CudaVideoEncoder.open(
             self.save_file_path,

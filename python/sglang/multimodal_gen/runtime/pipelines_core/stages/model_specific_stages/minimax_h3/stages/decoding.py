@@ -47,6 +47,7 @@ from sglang.multimodal_gen.runtime.utils.torch_compile import (
 )
 
 
+
 def _required_tensor(value, path: str) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
         raise ValueError(f"{path} must be a torch.Tensor")
@@ -366,19 +367,70 @@ class MiniMaxH3DecodingStage(DecodingStage):
     def _decode_replica_audio(
         self, audio_latent: torch.Tensor, server_args: ServerArgs
     ) -> tuple[torch.Tensor, int]:
-        # Audio VAE weights are replicated. Decode on replica rank 0 and broadcast
-        # only within the request's replica, excluding independent DP replicas.
+        return self._finish_replica_audio(
+            self._start_replica_audio(audio_latent, server_args), audio_latent
+        )
+
+    def _start_replica_audio(
+        self,
+        audio_latent: torch.Tensor,
+        server_args: ServerArgs,
+        side_stream: bool = False,
+    ) -> dict:
+        """Decode the audio on replica rank 0 (its weights are replicated); the
+        other ranks only receive it in _finish_replica_audio. side_stream: launch
+        the decode on its own CUDA stream so it runs alongside the video decode
+        that follows (when tile rank 0 has decode slack); the payload is complete once the
+        job's event has completed."""
         replica_group = get_replica_group() if model_parallel_is_initialized() else None
-        is_audio_owner = replica_group is None or replica_group.rank_in_group == 0
-        owner_exception = None
-        owner_error = None
-        audio_payload = None
-        if is_audio_owner:
-            try:
-                audio_payload = self._decode_audio(audio_latent, server_args)
-            except Exception as exc:
-                owner_exception = exc
-                owner_error = f"{type(exc).__name__}: {exc}"
+        job = {"owner": replica_group is None or replica_group.rank_in_group == 0,
+               "payload": None, "exception": None, "error": None, "event": None}
+        if not job["owner"]:
+            return job
+        try:
+            if side_stream and audio_latent.is_cuda:
+                caller = torch.cuda.current_stream(audio_latent.device)
+                stream = torch.cuda.Stream(device=audio_latent.device)
+                stream.wait_stream(caller)
+                audio_latent.record_stream(stream)
+                with torch.cuda.stream(stream):
+                    job["payload"] = self._decode_audio(audio_latent, server_args)
+                    job["event"] = torch.cuda.Event()
+                    job["event"].record(stream)
+                for value in job["payload"].values():
+                    if isinstance(value, torch.Tensor) and value.is_cuda:
+                        value.record_stream(caller)
+            else:
+                job["payload"] = self._decode_audio(audio_latent, server_args)
+        except Exception as exc:
+            job["exception"] = exc
+            job["error"] = f"{type(exc).__name__}: {exc}"
+        return job
+
+    @staticmethod
+    def _local_audio(job: dict, batch_size: int):
+        """Rank 0's own audio (waveform for the output, sample rate) once its
+        decode has finished; for the streaming encoder that opens during the
+        video decode."""
+        if job["exception"] is not None:
+            raise job["exception"]
+        if job["event"] is not None:
+            job["event"].synchronize()
+        waveform = _required_tensor(job["payload"].get("waveform"), "audio_vae.decode")
+        return (
+            _canonical_output_audio_waveform(waveform, batch_size=batch_size)[0],
+            int(job["payload"]["sample_rate"]),
+        )
+
+    def _finish_replica_audio(self, job: dict, audio_latent: torch.Tensor) -> tuple[torch.Tensor, int]:
+        """Raise the owner's decode error on every rank, else broadcast its
+        payload within the request's replica (excluding independent DP replicas)."""
+        replica_group = get_replica_group() if model_parallel_is_initialized() else None
+        owner_exception = job["exception"]
+        owner_error = job["error"]
+        audio_payload = job["payload"]
+        if job["event"] is not None:
+            torch.cuda.current_stream(audio_latent.device).wait_event(job["event"])
         if replica_group is not None:
             owner_error = replica_group.broadcast_object(owner_error, src=0)
         if owner_error is not None:
@@ -461,12 +513,33 @@ class MiniMaxH3DecodingStage(DecodingStage):
         if self.video_vae is None:
             raise RuntimeError("MiniMax H3 tasks require the video_vae output decoder")
         batch_size = int(visual_latent.shape[0])
-        audio_waveform, audio_sample_rate = self._decode_replica_audio(
-            audio_latent, server_args
-        )
-        output_audio_waveform = _canonical_output_audio_waveform(
-            audio_waveform, batch_size=batch_size
-        )
+        # When this decode's VAE tiling leaves tile
+        # rank 0 (the audio owner and output writer) with fewer tiles than the
+        # busiest rank (VideoVAE.decode_tile_slack, computed from the latent's
+        # geometry and the tile-parallel world, so every rank decides alike),
+        # rank 0 decodes the audio on a side stream during the video decode and
+        # the broadcast moves after it; otherwise the audio is decoded and
+        # broadcast first, as before. Same computation either way.
+        overlap_audio = False
+        if model_parallel_is_initialized():
+            slack = getattr(self.video_vae, "decode_tile_slack", None)
+            overlap_audio = (
+                get_replica_group().world_size > 1
+                and slack is not None
+                and slack(visual_latent) > 0
+            )
+        audio_job = None
+        output_audio_waveform = None
+        audio_sample_rate = None
+        if overlap_audio:
+            audio_job = self._start_replica_audio(audio_latent, server_args, side_stream=True)
+        else:
+            audio_waveform, audio_sample_rate = self._decode_replica_audio(
+                audio_latent, server_args
+            )
+            output_audio_waveform = _canonical_output_audio_waveform(
+                audio_waveform, batch_size=batch_size
+            )
         streamed_output_path = streamed_video_output_path(
             batch, server_args, batch_size
         )
@@ -514,13 +587,22 @@ class MiniMaxH3DecodingStage(DecodingStage):
                 stream = None
                 decode_kwargs = {}
                 if streamed_output_path is not None:
-                    stream = EncodeWhileDecoding(
-                        streamed_output_path,
-                        batch,
-                        finish_frames,
-                        output_audio_waveform[0],
-                        audio_sample_rate,
-                    )
+                    if audio_job is not None:
+                        # rank 0 (the only streaming rank) owns the audio job
+                        stream = EncodeWhileDecoding(
+                            streamed_output_path,
+                            batch,
+                            finish_frames,
+                            functools.partial(self._local_audio, audio_job, batch_size),
+                        )
+                    else:
+                        stream = EncodeWhileDecoding(
+                            streamed_output_path,
+                            batch,
+                            finish_frames,
+                            output_audio_waveform[0],
+                            audio_sample_rate,
+                        )
                     decode_kwargs["on_frames"] = stream
                 try:
                     with (
@@ -546,6 +628,13 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     if stream is not None:
                         stream.abort()
                     raise
+                if audio_job is not None:
+                    audio_waveform, audio_sample_rate = self._finish_replica_audio(
+                        audio_job, audio_latent
+                    )
+                    output_audio_waveform = _canonical_output_audio_waveform(
+                        audio_waveform, batch_size=batch_size
+                    )
                 if output_file_paths is None:
                     # callbacks borrow slices of decoded; only the final output owns it
                     visual_frames = finish_frames(decoded, runtime_owned=True)

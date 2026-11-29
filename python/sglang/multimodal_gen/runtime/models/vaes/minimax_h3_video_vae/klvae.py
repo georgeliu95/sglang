@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 
-from .batching import decode_windows, forward_many
+from .batching import decode_window_groups, decode_windows, forward_many
 from .processor import (
     VAEProcessor,
     get_denormalize_transform,
@@ -51,6 +51,11 @@ logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 _TEMPORAL_BLEND_FUSION = BitExactFusionGate(
     "MiniMax-H3 VAE temporal blend write", per_signature=True
 )
+
+# Largest number of temporal windows whose tiles one parallel decode round spreads
+# over the tile ranks (_window_group). Each window still runs its own forward, so
+# a rank's batch stays one window's share of tiles.
+_WINDOW_GROUP_MAX = 4
 
 
 def _gate_admits(gate: BitExactFusionGate, sig) -> bool:
@@ -358,14 +363,18 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         return output
 
-    def _all_gather_tiled_results(self, tasks, num_tiles):
+    def _all_gather_tiled_results(self, tasks, num_tiles, slot_of=None):
+        # slot_of(rank) -> the round-robin slot whose tiles that rank decoded (identity unless the decode rotates
+        # slots, see _tile_slot).
         tile_rank, tile_world_size = get_tile_parallel_state()
+        if slot_of is None:
+            slot_of = lambda rank: rank  # noqa: E731
 
         if not tasks:
             raise ValueError(f"Found empty tasks on tile rank {tile_rank}")
 
         expected_tasks = (
-            num_tiles - tile_rank + tile_world_size - 1
+            num_tiles - slot_of(tile_rank) + tile_world_size - 1
         ) // tile_world_size
         if len(tasks) != expected_tasks:
             raise ValueError(
@@ -395,22 +404,91 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         if nccl_free():
             gathered = list(
-                spark_all_gather(coordinator, stacked).chunk(tile_world_size, dim=0)
+                spark_all_gather(
+                    coordinator,
+                    stacked,
+                    # keep the gather's arrival waits out of the shared hardware queues until the GPU gets here (the
+                    # video encoder's frame copies run during the next window group's decode)
+                    host_gate=True,
+                ).chunk(tile_world_size, dim=0)
             )
         else:
             gathered = coordinator.all_gather(stacked, separate_tensors=True)
 
         results = [None] * num_tiles
         for rank, rank_tensors in enumerate(gathered):
-            num_rank_tasks = (num_tiles - rank + tile_world_size - 1) // tile_world_size
+            slot = slot_of(rank)
+            num_rank_tasks = (num_tiles - slot + tile_world_size - 1) // tile_world_size
             for k in range(num_rank_tasks):
-                global_idx = k * tile_world_size + rank
+                global_idx = k * tile_world_size + slot
                 results[global_idx] = rank_tensors[k]
 
         return results
 
     def _local_tile_indices(self, num_tiles, tile_rank, tile_world_size):
         return list(range(tile_rank, num_tiles, tile_world_size))
+
+    @staticmethod
+    def _tile_slot(rank, world, num_tiles):
+        """The round-robin decode slot of a tile rank over num_tiles tasks (one window's tiles, or a window group's, see
+        tiled_decode_windows). Slots 0 .. num_tiles % world - 1 hold one tile more, so the slots are rotated by
+        num_tiles % world: tile rank 0 (which also decodes the audio and writes the output) holds one of the lighter
+        slots whenever the tiles do not divide evenly; computed from each window's own geometry, identity when they
+        divide evenly. Every tile is decoded exactly as without the rotation, only on another rank, and reassembled in
+        its own place."""
+        if world <= 1:
+            return rank
+        return (rank + num_tiles % world) % world
+
+    @staticmethod
+    def _window_group(num_tiles, world):
+        """Temporal windows whose tiles tiled_decode_windows spreads over the tile ranks as one task list.
+        With num_tiles not divisible by world, per-window round robin gives the busiest rank one tile more in every
+        window and every window's gather waits for it; a group of G windows evens that out. G minimizes the busiest
+        rank's tiles per window, ceil(G * num_tiles / world) / G, over 1 .. _WINDOW_GROUP_MAX, the smallest such G; 1
+        (no grouping) when the tiles divide evenly. Derived from the geometry and the tile-parallel world, so every
+        rank picks the same G."""
+        if world <= 1:
+            return 1
+        best, best_tiles = 1, -(-num_tiles // world)
+        for group in range(2, _WINDOW_GROUP_MAX + 1):
+            tiles = -(-group * num_tiles // world)
+            if tiles * best < best_tiles * group:
+                best, best_tiles = group, tiles
+        return best
+
+    def _decode_tiles_and_world(self, z):
+        """(num_tiles, tile-parallel world) of a parallel tiled decode of latent z; world 1 when it is not one."""
+        height, width = z.shape[-2] * self.vae_ratio, z.shape[-1] * self.vae_ratio
+        num_tiles = len(self.split_tiles(height, True)[0]) * len(self.split_tiles(width, True)[0])
+        if not (self.decoder_tiling and self.parallel_tiling):
+            return num_tiles, 1
+        _, world = get_tile_parallel_state()
+        return num_tiles, (world if world <= num_tiles else 1)
+
+    def _decode_window_group(self, z):
+        """Window group size for the temporal decode of latent z (1 = one window at a time); see _window_group."""
+        num_tiles, world = self._decode_tiles_and_world(z)
+        if world <= 1 or self._batch_caps()[1] != 1:
+            return 1
+        return self._window_group(num_tiles, world)
+
+    def decode_tile_slack(self, z):
+        """Tiles that tile rank 0 decodes fewer than the busiest rank over the whole decode of latent z (0 without
+        parallel tiled decode), following the window grouping. The decode stage overlaps the audio decode with the
+        video decode only when this is positive."""
+        num_tiles, world = self._decode_tiles_and_world(z)
+        if world <= 1:
+            return 0
+        windows = self._decode_window_plan(z.shape[2])[1] if self.use_3d_conv and z.ndim == 5 else 1
+        group = self._decode_window_group(z) if windows > 1 else 1
+        loads = [0] * world
+        for start in range(0, windows, group):
+            tasks = num_tiles * min(group, windows - start)
+            for rank in range(world):
+                slot = self._tile_slot(rank, world, tasks)
+                loads[rank] += (tasks - slot + world - 1) // world
+        return max(loads) - loads[0]
 
     def _run_tile_tasks(
         self, tiles, tile_indices, forward_fn, cls_agg=None, *, tile_batch: int = 1
@@ -482,14 +560,23 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         return z
 
     def tiled_decode(self, z):
+        return self.tiled_decode_windows([z])[0]
+
+    def tiled_decode_windows(self, zs):
+        """Tiled decode of one or more temporal windows of one canvas. The tiles of all windows form one task list,
+        task k = window * num_tiles + tile, dealt round robin over the tile ranks (slot of a rank: _tile_slot over the
+        group's task count). Each rank decodes its tiles window by window with the same per-window forwards as a
+        single-window decode, and only then gathers the windows one by one, so the busiest rank's extra tiles spread
+        over the group instead of repeating in every window. Every tile is decoded exactly as alone and reassembled in
+        its own place; one window is the original per-window decode."""
         if self.parallel_tiling:  # Fast online decoding for large videos
             tile_rank, tile_world_size = get_tile_parallel_state()
         else:
             tile_rank, tile_world_size = 0, 1
 
         height, width = (
-            z.shape[-2] * self.vae_ratio,
-            z.shape[-1] * self.vae_ratio,
+            zs[0].shape[-2] * self.vae_ratio,
+            zs[0].shape[-1] * self.vae_ratio,
         )
         y_idx, y_len, y_overlap = self.split_tiles(height, True)
         x_idx, x_len, x_overlap = self.split_tiles(width, True)
@@ -501,43 +588,64 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             # tiling so no decode rank is assigned an empty task list.
             tile_rank, tile_world_size = 0, 1
 
-        z_tiles = []
-        for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
-            i_pos, i_len = (
-                i_pos // self.vae_ratio,
-                i_len // self.vae_ratio,
-            )
-            for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len)):
-                j_pos, j_len = (j_pos // self.vae_ratio, j_len // self.vae_ratio)
-                tile = z[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
-                z_tiles.append(tile)
+        group_tasks = num_tiles * len(zs)
 
-        local_tile_indices = self._local_tile_indices(
-            num_tiles, tile_rank, tile_world_size
-        )
+        def slot_of(rank, window):
+            # The rank's slot among this window's tiles: tile t of window w is task w * num_tiles + t.
+            return (self._tile_slot(rank, tile_world_size, group_tasks) - window * num_tiles) % tile_world_size
+
         tile_batch, _ = self._batch_caps()
         if self.training and self.decoder.mask_enabled:
             tile_batch = 1
-        decoded_tasks = self._run_tile_tasks(
-            z_tiles, local_tile_indices, self.decode, tile_batch=tile_batch
-        )
         fp16_tiles = tiles_fp16()
-        if fp16_tiles:
-            decoded_tasks = [task.half() for task in decoded_tasks]
 
-        if tile_world_size > 1:
-            all_decoded = self._all_gather_tiled_results(decoded_tasks, num_tiles)
-        else:
-            all_decoded = decoded_tasks
+        decoded_windows = []
+        for window, z in enumerate(zs):
+            z_tiles = []
+            for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
+                i_pos, i_len = (
+                    i_pos // self.vae_ratio,
+                    i_len // self.vae_ratio,
+                )
+                for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len)):
+                    j_pos, j_len = (j_pos // self.vae_ratio, j_len // self.vae_ratio)
+                    tile = z[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
+                    z_tiles.append(tile)
 
-        rows = [[None for _ in range(j_max)] for _ in range(i_max)]
-        for idx, decoded in enumerate(all_decoded):
-            i, j = idx // j_max, idx % j_max
-            tile = decoded.to(z.device)
-            rows[i][j] = tile.float() if fp16_tiles else tile
+            local_tile_indices = self._local_tile_indices(
+                num_tiles, slot_of(tile_rank, window), tile_world_size
+            )
+            decoded_tasks = self._run_tile_tasks(
+                z_tiles, local_tile_indices, self.decode, tile_batch=tile_batch
+            )
+            if fp16_tiles:
+                decoded_tasks = [task.half() for task in decoded_tasks]
+            decoded_windows.append(decoded_tasks)
 
-        dec = self._assemble_tiles(rows, y_overlap, x_overlap)
-        return dec
+        # Host work that fits here, while the GPU still decodes this group's tiles (see _decode_temporal_streaming).
+        before_gathers = getattr(self, "_before_tile_gathers", None)
+        if before_gathers is not None:
+            before_gathers()
+
+        outputs = []
+        for window, z in enumerate(zs):
+            decoded_tasks, decoded_windows[window] = decoded_windows[window], None
+            if tile_world_size > 1:
+                all_decoded = self._all_gather_tiled_results(
+                    decoded_tasks, num_tiles, lambda rank, w=window: slot_of(rank, w)
+                )
+            else:
+                all_decoded = decoded_tasks
+
+            rows = [[None for _ in range(j_max)] for _ in range(i_max)]
+            for idx, decoded in enumerate(all_decoded):
+                i, j = idx // j_max, idx % j_max
+                tile = decoded.to(z.device)
+                rows[i][j] = tile.float() if fp16_tiles else tile
+            del decoded_tasks, all_decoded
+
+            outputs.append(self._assemble_tiles(rows, y_overlap, x_overlap))
+        return outputs
 
     def enable_tiling(self) -> None:
         """Turn on tiled decode for subsequent decodes.
@@ -701,6 +809,11 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
     def _iter_decoded_windows(self, z, head, tail, count):
         _, window_batch = self._batch_caps()
+        group = self._decode_window_group(z) if count > 1 else 1
+        if group > 1:
+            return decode_window_groups(
+                self, z, head=head, tail=tail, count=count, group=group
+            )
         return decode_windows(
             self, z, head=head, tail=tail, count=count, window_limit=window_batch
         )
@@ -767,9 +880,35 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         logical_frames = 0
         dropped_frames = 0
         decoded_count = 0
+        early = None
+
+        def allocate_early():
+            # Allocate the output video (about 1.5 GiB of fp32 at 768p) once the first window group's tiles are
+            # enqueued, while the host is far ahead of the GPU. Allocated at the first write, its new memory mapping
+            # costs the host tens of ms between the first two window groups, where a host gated at the VAE gathers
+            # (spark_all_gather host_gate) has no lead to hide it; allocated at the start of the decode, it delays
+            # the first tiles. Used only if the first part's shape, dtype and device match; the frames written are
+            # the same either way.
+            nonlocal early
+            self._before_tile_gathers = None
+            if dec is not None or early is not None:
+                return
+            early = torch.empty(
+                (
+                    z.shape[0],
+                    3,
+                    output_frames,
+                    z.shape[-2] * self.vae_ratio,
+                    z.shape[-1] * self.vae_ratio,
+                ),
+                dtype=torch.float32 if tiles_fp16() else self.dtype,
+                device=z.device,
+            )
+
+        self._before_tile_gathers = allocate_early
 
         def write_part(part, overlap=None):
-            nonlocal dec, write_pos, logical_frames, dropped_frames
+            nonlocal dec, early, write_pos, logical_frames, dropped_frames
             part_frames = int(part.shape[2])
             if part_frames <= 0:
                 return
@@ -777,7 +916,16 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             if dec is None:
                 out_shape = list(part.shape)
                 out_shape[2] = output_frames
-                dec = torch.empty(out_shape, dtype=part.dtype, device=part.device)
+                if (
+                    early is not None
+                    and list(early.shape) == out_shape
+                    and early.dtype == part.dtype
+                    and early.device == part.device
+                ):
+                    dec = early
+                else:
+                    dec = torch.empty(out_shape, dtype=part.dtype, device=part.device)
+                early = None
 
             remaining = int(dec.shape[2]) - write_pos
             copy_frames = min(part_frames, max(0, remaining))
@@ -829,6 +977,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
             del clip_dec
 
+        self._before_tile_gathers = None
         if dec is None:
             raise RuntimeError("decode_temporal streaming produced no output tensor")
         if (
@@ -845,28 +994,25 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         return dec
 
-    def decode_temporal(self, z, on_frames=None):
-        chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
-
+    def _decode_window_plan(self, tokens):
+        """(pad_tokens, windows) of decode_temporal for a latent of `tokens` temporal tokens."""
         isolated_token_num = 0
         if self.isolated_first_frame and self.frame_pre_padding == 0:
             isolated_token_num = isolated_token_num + 1
         if self.isolated_last_frame:
             isolated_token_num = isolated_token_num + 1
 
-        pseudo_total_tokens = z.shape[2] - isolated_token_num + self.token_drop
+        pseudo_total_tokens = tokens - isolated_token_num + self.token_drop
+        pad_tokens = (-pseudo_total_tokens) % self.tokens_chunk_size
+        pseudo_num_chunks = (pseudo_total_tokens + pad_tokens) // self.tokens_chunk_size
+        return pad_tokens, pseudo_num_chunks - int(self.token_drop > 0)
 
-        pad_tokens = 0
-        remainder = pseudo_total_tokens % self.tokens_chunk_size
-        if remainder != 0:
-            if self.training:
-                raise ValueError(f"Temporal token length {z.shape[2]} is wrong!")
-            else:
-                pad_tokens = self.tokens_chunk_size - remainder
-                pseudo_total_tokens = pseudo_total_tokens + pad_tokens
+    def decode_temporal(self, z, on_frames=None):
+        chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
 
-        pseudo_num_chunks = pseudo_total_tokens // self.tokens_chunk_size
-        num_chunks = pseudo_num_chunks - int(self.token_drop > 0)
+        pad_tokens, num_chunks = self._decode_window_plan(z.shape[2])
+        if pad_tokens and self.training:
+            raise ValueError(f"Temporal token length {z.shape[2]} is wrong!")
 
         z_head = None
         if self.isolated_first_frame and self.frame_pre_padding == 0:
