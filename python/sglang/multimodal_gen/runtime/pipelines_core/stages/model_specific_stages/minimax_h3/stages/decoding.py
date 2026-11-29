@@ -414,8 +414,12 @@ class MiniMaxH3DecodingStage(DecodingStage):
         video decode."""
         if job["exception"] is not None:
             raise job["exception"]
+        from sglang.multimodal_gen.runtime.utils import decode_trace
+
+        decode_trace.mark("local audio wait (encoder open)")
         if job["event"] is not None:
             job["event"].synchronize()
+        decode_trace.mark("local audio ready")
         waveform = _required_tensor(job["payload"].get("waveform"), "audio_vae.decode")
         return (
             _canonical_output_audio_waveform(waveform, batch_size=batch_size)[0],
@@ -431,8 +435,11 @@ class MiniMaxH3DecodingStage(DecodingStage):
         audio_payload = job["payload"]
         if job["event"] is not None:
             torch.cuda.current_stream(audio_latent.device).wait_event(job["event"])
+        from sglang.multimodal_gen.runtime.utils import decode_trace
+
         if replica_group is not None:
             owner_error = replica_group.broadcast_object(owner_error, src=0)
+        decode_trace.mark("audio owner_error broadcast")
         if owner_error is not None:
             if owner_exception is not None:
                 raise owner_exception
@@ -500,6 +507,9 @@ class MiniMaxH3DecodingStage(DecodingStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
+        from sglang.multimodal_gen.runtime.utils import decode_trace
+
+        decode_trace.mark("decode stage start")
         _minimax_h3_decoder_task(batch)
         visual_latent = _required_tensor(batch.latents, "batch.latents")
         audio_latent = _required_tensor(batch.audio_latents, "batch.audio_latents")
@@ -533,6 +543,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
         audio_sample_rate = None
         if overlap_audio:
             audio_job = self._start_replica_audio(audio_latent, server_args, side_stream=True)
+            decode_trace.mark("audio job enqueued (side stream)")
         else:
             audio_waveform, audio_sample_rate = self._decode_replica_audio(
                 audio_latent, server_args
@@ -540,6 +551,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             output_audio_waveform = _canonical_output_audio_waveform(
                 audio_waveform, batch_size=batch_size
             )
+            decode_trace.mark("audio decoded and broadcast (serial)")
         streamed_output_path = streamed_video_output_path(
             batch, server_args, batch_size
         )
@@ -612,7 +624,9 @@ class MiniMaxH3DecodingStage(DecodingStage):
                         ),
                         set_forward_context(current_timestep=0, attn_metadata=None),
                     ):
+                        decode_trace.mark("video decode start")
                         decoded = video_decode(visual_decode_latent, **decode_kwargs)
+                        decode_trace.mark("video decode returned")
                     from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
                         check_transport,
                         nccl_free,
@@ -622,8 +636,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
                         # The step loop's and the decode's spark_rdma gathers do
                         # not block; raise any transport error once per request.
                         check_transport()
+                        decode_trace.mark("check_transport done")
                     if stream is not None:
                         output_file_paths = stream.finish()
+                        decode_trace.mark("stream.finish done")
                 except BaseException:
                     if stream is not None:
                         stream.abort()
@@ -632,6 +648,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
                     audio_waveform, audio_sample_rate = self._finish_replica_audio(
                         audio_job, audio_latent
                     )
+                    decode_trace.mark("audio finished and broadcast")
                     output_audio_waveform = _canonical_output_audio_waveform(
                         audio_waveform, batch_size=batch_size
                     )
@@ -644,6 +661,8 @@ class MiniMaxH3DecodingStage(DecodingStage):
             visual_frames = server_args.pipeline_config.post_decoding(
                 visual_frames, server_args
             )
+        decode_trace.mark("decode stage end")
+        decode_trace.dump("decode")
         return OutputBatch(
             output=visual_frames,
             output_file_paths=output_file_paths,

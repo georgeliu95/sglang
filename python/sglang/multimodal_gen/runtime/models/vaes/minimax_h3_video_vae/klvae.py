@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
+from sglang.multimodal_gen.runtime.utils import decode_trace
 
 from .batching import decode_window_groups, decode_windows, forward_many
 from .processor import (
@@ -621,6 +622,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             if fp16_tiles:
                 decoded_tasks = [task.half() for task in decoded_tasks]
             decoded_windows.append(decoded_tasks)
+            decode_trace.mark(f"tiles enqueued g{len(zs)} w{window}")
 
         # Host work that fits here, while the GPU still decodes this group's tiles (see _decode_temporal_streaming).
         before_gathers = getattr(self, "_before_tile_gathers", None)
@@ -631,9 +633,11 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         for window, z in enumerate(zs):
             decoded_tasks, decoded_windows[window] = decoded_windows[window], None
             if tile_world_size > 1:
+                decode_trace.mark(f"gather enqueue w{window}")
                 all_decoded = self._all_gather_tiled_results(
                     decoded_tasks, num_tiles, lambda rank, w=window: slot_of(rank, w)
                 )
+                decode_trace.mark(f"gather returned w{window}")
             else:
                 all_decoded = decoded_tasks
 
@@ -645,6 +649,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             del decoded_tasks, all_decoded
 
             outputs.append(self._assemble_tiles(rows, y_overlap, x_overlap))
+            decode_trace.mark(f"assembled w{window}")
         return outputs
 
     def enable_tiling(self) -> None:
@@ -904,6 +909,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 dtype=torch.float32 if tiles_fp16() else self.dtype,
                 device=z.device,
             )
+            decode_trace.mark("output allocated early")
 
         self._before_tile_gathers = allocate_early
 
@@ -925,6 +931,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                     dec = early
                 else:
                     dec = torch.empty(out_shape, dtype=part.dtype, device=part.device)
+                    decode_trace.mark("output allocated")
                 early = None
 
             remaining = int(dec.shape[2]) - write_pos
@@ -935,7 +942,9 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 )
                 write_pos += copy_frames
                 if on_frames is not None:
+                    decode_trace.mark(f"on_frames {copy_frames} frames at {write_pos - copy_frames}")
                     on_frames(dec[:, :, write_pos - copy_frames : write_pos])
+                    decode_trace.mark("on_frames returned")
             dropped_frames += part_frames - copy_frames
 
         for i, clip_dec in self._iter_decoded_windows(z, z_head, z_tail, num_chunks):

@@ -28,6 +28,8 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.multimodal_gen.runtime.utils import decode_trace
+
 try:
     import scipy.io.wavfile as scipy_wavfile
 except ImportError:  # pragma: no cover
@@ -557,7 +559,9 @@ class CudaVideoEncoder:
                 chunk = chunk.permute(1, 2, 3, 0).contiguous()
                 ready = torch.cuda.Event()
                 ready.record(stream)
+            decode_trace.mark(f"encoder put {end - start} frames (queue {self._queue.qsize()})")
             self._put((chunk, ready))
+            decode_trace.mark("encoder put returned")
             self._frames_queued += end - start
 
     def close(self) -> None:
@@ -571,9 +575,11 @@ class CudaVideoEncoder:
                     if self._process.poll():
                         raise self._ffmpeg_error() from self._error
                     raise RuntimeError("video encoder failed") from self._error
+                decode_trace.mark("encoder writer thread joined")
                 self._process.stdin.close()
                 if self._process.wait():
                     raise self._ffmpeg_error()
+                decode_trace.mark("ffmpeg exited")
         except BaseException:
             self.abort()
             raise
@@ -634,12 +640,15 @@ class CudaVideoEncoder:
                     copy_stream.wait_event(ready)
                     with torch.cuda.stream(copy_stream):
                         buffer.tensor[:count].copy_(chunk, non_blocking=True)
+                    decode_trace.mark(f"writer got {count} frames", gpu=False)
                     copy_stream.synchronize()
+                    decode_trace.mark("writer staged", gpu=False)
                     # the copy is done, so the allocator may hand this block out again
                     del chunk, ready
                     # write() copies into the pipe; sendfile would only lend it these
                     # pages, and the next chunk overwrites them before ffmpeg reads
                     _write_all(stdin.fileno(), staged[: count * frame_bytes])
+                    decode_trace.mark("writer piped", gpu=False)
         except BaseException as exc:
             self._error = exc
             while self._queue.get() is not None:
