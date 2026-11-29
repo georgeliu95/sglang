@@ -1702,7 +1702,7 @@ class MiniMaxH3Attention(nn.Module):
         if self._qkv_epilogue_eligible(
             x_prequant, rope_cache, ulysses_active=ulysses_active, ring_active=ring_active
         ):
-            qkv, kv_stats = self._qkv_norm_rope_projection(x_prequant, rope_cache)
+            qkv, kv_stats = self._qkv_norm_rope_projection(x_prequant, rope_cache, k_extremes=ulysses_active)
         else:
             qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
@@ -1758,13 +1758,13 @@ class MiniMaxH3Attention(nn.Module):
         ulysses_active: bool,
         ring_active: bool,
     ) -> bool:
-        """The QKV projection runs as the norm/RoPE/statistics epilogue GEMM (fp8_cute_mm_qkv_norm_rope): on the Spark
-        RDMA head-group path, with the producer's token-FP8 rows and the delivery's per-channel FP8 qkv_proj."""
+        """The QKV projection runs as the norm/RoPE/statistics epilogue GEMM (fp8_cute_mm_qkv_norm_rope) under the GB10
+        delivery, on the Spark RDMA head-group path or on one GPU, with the producer's token-FP8 rows and the
+        delivery's per-channel FP8 qkv_proj."""
         if not (
-            _SPARK_RDMA_ATTENTION
+            _GB10_DELIVERY
             and x_prequant is not None
             and rope_cache is not None
-            and ulysses_active
             and not ring_active
             and self._use_fused_qknorm_rope
             and self._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
@@ -1779,13 +1779,17 @@ class MiniMaxH3Attention(nn.Module):
         return eligible(values, weight, scales.reshape(-1), self.qkv_proj.weight_scale.reshape(-1), torch.bfloat16)
 
     def _qkv_norm_rope_projection(
-        self, x_prequant: tuple[torch.Tensor, torch.Tensor], rope_cache: tuple[torch.Tensor, torch.Tensor]
+        self,
+        x_prequant: tuple[torch.Tensor, torch.Tensor],
+        rope_cache: tuple[torch.Tensor, torch.Tensor],
+        *,
+        k_extremes: bool,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """(qkv [rows, 3 * heads * head_dim] with normalized, rotated Q/K heads, kv_stats): the K column sums and V
         column abs-max as [1, heads, head_dim] FP32, Sage's Q 32-row group abs-max as [1, heads, slots] FP32 (None
-        when the shard is not 32-row aligned), and on a shard of whole 64-row groups the column max of k and of -k per
-        16-row chunk [rows / 16, heads, 2, head_dim] FP32, from which the pipeline derives Sage's K group abs-max
-        instead of FlashInfer's pass over K."""
+        when the shard is not 32-row aligned), and with k_extremes (the Spark pipeline) on a shard of whole 64-row
+        groups the column max of k and of -k per 16-row chunk [rows / 16, heads, 2, head_dim] FP32, from which the
+        pipeline derives Sage's K group abs-max instead of FlashInfer's pass over K."""
         from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm_qkv_norm_rope
 
         if self._qkv_norm_weights is None:
@@ -1795,7 +1799,7 @@ class MiniMaxH3Attention(nn.Module):
         values, scales = x_prequant
         cos, sin = _norm_rope_tables(rope_cache)
         rows = values.shape[0]
-        k_minmax = rows % 64 == 0
+        k_minmax = k_extremes and rows % 64 == 0
         out = fp8_cute_mm_qkv_norm_rope(
             values,
             self.qkv_proj.weight,
