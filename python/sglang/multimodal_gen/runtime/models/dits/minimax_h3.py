@@ -1680,8 +1680,10 @@ class MiniMaxH3Attention(nn.Module):
         self, x_prequant: tuple[torch.Tensor, torch.Tensor], rope_cache: tuple[torch.Tensor, torch.Tensor]
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """(qkv [rows, 3 * heads * head_dim] with normalized, rotated Q/K heads, kv_stats): the K column sums and V
-        column abs-max as [1, heads, head_dim] FP32, and Sage's Q 32-row group abs-max as [1, heads, slots] FP32 (None
-        when the shard is not 32-row aligned)."""
+        column abs-max as [1, heads, head_dim] FP32, Sage's Q 32-row group abs-max as [1, heads, slots] FP32 (None
+        when the shard is not 32-row aligned), and on a shard of whole 64-row groups the column max of k and of -k per
+        16-row chunk [rows / 16, heads, 2, head_dim] FP32, from which the pipeline derives Sage's K group abs-max
+        instead of FlashInfer's pass over K."""
         from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm_qkv_norm_rope
 
         if self._qkv_norm_weights is None:
@@ -1690,7 +1692,9 @@ class MiniMaxH3Attention(nn.Module):
             ).contiguous()
         values, scales = x_prequant
         cos, sin = _norm_rope_tables(rope_cache)
-        qkv, partials, q_chunks = fp8_cute_mm_qkv_norm_rope(
+        rows = values.shape[0]
+        k_minmax = rows % 64 == 0
+        out = fp8_cute_mm_qkv_norm_rope(
             values,
             self.qkv_proj.weight,
             scales.reshape(-1),
@@ -1700,10 +1704,11 @@ class MiniMaxH3Attention(nn.Module):
             sin=sin,
             heads=self.num_heads,
             eps=self.q_norm.eps,
+            k_minmax=k_minmax,
         )
+        qkv, partials, q_chunks = out[:3]
         k_sum = partials[:, :, 0].sum(dim=0, keepdim=False)[None]
         v_amax = partials[:, :, 1].amax(dim=0)[None]
-        rows = values.shape[0]
         q_amax = None
         if rows % 32 == 0:
             # Every rank's shard starts on a 32-row group, so local group g is chunks 2g and 2g + 1; the trailing
@@ -1713,6 +1718,9 @@ class MiniMaxH3Attention(nn.Module):
             grouped = q_chunks[: 2 * groups].view(groups, 2, self.num_heads, -1).amax(dim=(1, 3)).clamp_min(1e-7)
             q_amax = torch.zeros((1, self.num_heads, (rows + 62) // 32), dtype=torch.float32, device=qkv.device)
             q_amax[0, :, :groups] = grouped.t()
+        if k_minmax:
+            # The kernel sizes its chunk rows by 128-row tiles; chunks past the shard hold no rows.
+            return qkv, (k_sum, v_amax, q_amax, out[3][: rows // 16])
         return qkv, (k_sum, v_amax, q_amax)
 
     def _out_proj_head_scaled(self, operand: HeadScaledOperand) -> torch.Tensor:
