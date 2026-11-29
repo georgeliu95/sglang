@@ -90,21 +90,12 @@ def get_tile_parallel_state():
 
 
 def tiles_fp16() -> bool:
-    """SGLANG_H3_VAE_TILE_FP16: decoded tiles kept and gathered as fp16, blended in fp32.
-
-    Unset: on under the GB10 delivery profile (SGLANG_H3_GB10_DELIVERY=1), off
-    otherwise. Applies whatever the tile world size, so one rank and many give
-    the same frames.
+    """Decoded tiles kept and gathered as fp16 (each rounded once after the decoder's fp32 output projection) and
+    blended in fp32 after the gather, under the GB10 delivery (SGLANG_H3_GB10_DELIVERY=1): half the tile memory and
+    AllGather traffic; frames differ from the fp32 path by at most one 8-bit level on about 1% of values. Applies
+    whatever the tile world size, so one rank and many give the same frames.
     """
-    raw = envs.SGLANG_H3_VAE_TILE_FP16
-    if raw is None or not raw.strip():
-        return os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
-    value = raw.strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    raise ValueError(f"SGLANG_H3_VAE_TILE_FP16={raw!r}: expected 1 or 0")
+    return os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
 
 
 class DiagonalGaussianDistribution(object):

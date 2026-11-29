@@ -69,7 +69,7 @@ def _pipeline_layer_ranges(num_layers: int, world: int) -> list[tuple[int, int]]
 
 @dataclass(frozen=True)
 class _PipelineStage:
-    """This rank's place in the text encoder's layer pipeline (SGLANG_H3_TEXT_ENCODER_PP)."""
+    """This rank's place in the text encoder's layer pipeline (see _pipeline_stage)."""
 
     group: Any  # the replica group's Gloo CPU group
     ranks: tuple[int, ...]  # global ranks, stage order
@@ -86,12 +86,23 @@ class _PipelineStage:
 
 
 def _pipeline_stage(num_layers: int) -> "_PipelineStage | None":
-    """SGLANG_H3_TEXT_ENCODER_PP: split the language layers over the request's
-    replica group, each rank keeping its contiguous slice resident; None when
-    off or on one rank."""
-    from sglang.multimodal_gen import envs
+    """Under the GB10 delivery (SGLANG_H3_GB10_DELIVERY=1) with the text encoder
+    resident, the language layers are split over the request's replica group:
+    each rank builds, loads and keeps resident only its contiguous slice (stage 0
+    also the token embedding and the vision tower); an encode passes the hidden
+    states from stage to stage over Gloo and the last stage's output reaches
+    every rank. Each layer sees the unsplit forward's inputs, so the output is
+    unchanged. None on one rank, or when the encoder is streamed or offloaded."""
+    import os
 
-    if not envs.SGLANG_H3_TEXT_ENCODER_PP:
+    if os.environ.get("SGLANG_H3_GB10_DELIVERY") != "1":
+        return None
+    from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+        RESIDENT,
+    )
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    if get_global_server_args().residency_mode("text_encoder") != RESIDENT:
         return None
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_replica_group,
@@ -100,15 +111,15 @@ def _pipeline_stage(num_layers: int) -> "_PipelineStage | None":
 
     if not model_parallel_is_initialized():
         raise RuntimeError(
-            "SGLANG_H3_TEXT_ENCODER_PP needs the model-parallel groups before the "
-            "text encoder is built"
+            "the text encoder's layer pipeline needs the model-parallel groups "
+            "before the text encoder is built"
         )
     group = get_replica_group()
     if group.world_size == 1:
         return None
     if group.world_size > num_layers:
         raise ValueError(
-            f"SGLANG_H3_TEXT_ENCODER_PP: {group.world_size} ranks for {num_layers} layers"
+            f"text encoder layer pipeline: {group.world_size} ranks for {num_layers} layers"
         )
     return _PipelineStage(
         group=group.cpu_group,

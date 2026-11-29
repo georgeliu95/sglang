@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_MAPPED_WILLNEED: bool = False
     SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ: bool = False
     SGLANG_DIFFUSION_DEBUG_HOST_MEMORY: bool = False
-    SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE: bool = False
     SGLANG_DIFFUSION_EARLY_PINNED: bool = False
     SGLANG_DIFFUSION_DEBUG_LAYERWISE_TIMING: bool = False
     SGLANG_DIFFUSION_DISABLE_LORA_MERGE_CACHE: bool = False
@@ -57,9 +56,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: int = 128
     SGLANG_H3_NCCL_FREE: bool = False
     SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
-    SGLANG_H3_BLOCK_EPILOGUE_FUSION: bool = False
-    SGLANG_H3_VAE_TILE_FP16: str | None = None
-    SGLANG_H3_TEXT_ENCODER_PP: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH: str | None = None
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY: bool = True
@@ -407,29 +403,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_H3_SPARK_COLLECTIVES_PORT": _lazy_int(
         "SGLANG_H3_SPARK_COLLECTIVES_PORT", 20901
     ),
-    # MiniMax H3 DiT block, token-FP8 path: the attention's gated residual and
-    # the MLP's RMSNorm + AdaLN + per-token FP8 quantization run as one kernel,
-    # each block's MLP gated residual also produces the next block's attention
-    # input in one kernel, and the attention's RMSNorm skips the BF16 rows when
-    # the attention reads only their shape (no VDN hybrid branch, no gate
-    # compression). Outputs are byte-identical.
-    "SGLANG_H3_BLOCK_EPILOGUE_FUSION": _lazy_bool("SGLANG_H3_BLOCK_EPILOGUE_FUSION"),
-    # MiniMax H3 video VAE tiled decode: keep and gather the decoded tiles as
-    # fp16 (each rounded once after the decoder's fp32 output projection) and
-    # blend them in fp32 after the gather. Half the tile memory and AllGather
-    # traffic; frames differ from the fp32 path by at most one 8-bit level on
-    # about 1% of values (LPIPS 2e-5, SSIM 0.9999 before x264; the encoded MP4
-    # is as far from the fp32 frames as the fp32 path's). Default on under
-    # SGLANG_H3_GB10_DELIVERY=1, off otherwise; 1/0 overrides.
-    "SGLANG_H3_VAE_TILE_FP16": _lazy_str("SGLANG_H3_VAE_TILE_FP16"),
-    # MiniMax H3 text encoder as a layer pipeline over the request's replica
-    # group: each rank builds, loads at startup and keeps resident only its
-    # contiguous slice of the language layers (stage 0 also the token embedding
-    # and the vision tower); an encode passes the hidden states from stage to
-    # stage over Gloo and the last stage's output reaches every rank. Each layer
-    # sees the unsplit forward's inputs, so the output is unchanged. Needs the
-    # text encoder resident (no layerwise/CPU offload).
-    "SGLANG_H3_TEXT_ENCODER_PP": _lazy_bool("SGLANG_H3_TEXT_ENCODER_PP"),
     # Offline export run ("early exit"): the first online build's AdaLN table
     # is written by rank 0 as a sidecar for --minimax-h3-adaln-cache-path
     # (never overwrites), then the request fails on every rank with
@@ -501,15 +474,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the kernel's view of the process.
     "SGLANG_DIFFUSION_DEBUG_HOST_MEMORY": _lazy_bool(
         "SGLANG_DIFFUSION_DEBUG_HOST_MEMORY"
-    ),
-    # Shared host/device pool: before the first request and after every
-    # request, advise the kernel to drop the page cache of the checkpoints of
-    # components resident on the device
-    # (their weights were copied at load; only a rebuilt AdaLN plan re-reads
-    # the DiT checkpoint). Layerwise-offloaded components, which stream from
-    # their checkpoint mapping every request, are never touched.
-    "SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE": _lazy_bool(
-        "SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE"
     ),
     # GB10 / shared host-device pool: at worker start, before the distributed environment and any model, drop this
     # model's checkpoint page cache and reserve the long-lived pinned buffers (MiniMax-H3 AdaLN host tier), so their

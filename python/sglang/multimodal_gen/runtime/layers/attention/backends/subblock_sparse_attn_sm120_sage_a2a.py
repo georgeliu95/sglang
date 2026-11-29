@@ -15,7 +15,6 @@ caller, rather than attempting a rank-local fallback after a collective.
 from __future__ import annotations
 
 import functools
-import os
 
 import torch
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
@@ -174,10 +173,7 @@ class _SparseSageA2ACompute:
     ) -> None:
         sparse_fwd = load_bsa_attn_sm120_blk64_sage_fwd()
 
-        fused = (
-            q_int8.is_cuda
-            and os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
-        )
+        fused = q_int8.is_cuda
         if fused:
             from .subblock_sparse.sage_a2a_kernels import (
                 mixed_row_indices,

@@ -7,6 +7,7 @@ is compiled per (M, N, K, device, variant) on first use (tens of seconds).
 
 from __future__ import annotations
 
+import os
 from typing import Final
 
 import msgspec
@@ -200,7 +201,7 @@ def eligible(
     bias: torch.Tensor | None = None,
 ) -> bool:
     """Opt-in; H3 projection shapes with per-row/per-column FP32 scales, no bias."""
-    if not envs.SGLANG_ENABLE_GB10_CUTE_FP8_GEMM.get():
+    if not (envs.SGLANG_ENABLE_GB10_CUTE_FP8_GEMM.get() or os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"):
         return False
     if a.ndim != 2 or b.ndim != 2 or out_dtype != torch.bfloat16 or bias is not None:
         return False

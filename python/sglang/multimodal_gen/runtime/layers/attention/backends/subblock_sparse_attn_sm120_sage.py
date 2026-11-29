@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM120 CAKE SSA using the native H3 schedule and modality-aware routing."""
 
-import os
-
 import torch
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.sage_sm120 import (
     load_quantize_sage_qkv_sm120,
@@ -89,7 +87,7 @@ class SubBlockSparseSageAttentionSM120Impl(SubBlockSparseAttentionImpl):
     def _sparse_attention(self, q, k, v, sparse_query_block_mask=None, out=None):
         from .subblock_sparse_attn_sm120_sage_a2a import _SparseSageA2ACompute
 
-        if q.is_cuda and os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0":
+        if q.is_cuda:
             # The quantizer reads strided BHSD views (head dim contiguous) and already writes CAKE's operand layout,
             # so neither the BHSD copies nor the NHD round trip + pack_cake_operands are needed: same bytes.
             qi, ki, vf, qs, ks, vs = load_quantize_sage_qkv_sm120()(

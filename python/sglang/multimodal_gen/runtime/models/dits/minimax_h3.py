@@ -430,10 +430,6 @@ def _accepts_mxfp8_input(linear: nn.Module) -> bool:
     )
 
 
-# SGLANG_H3_TOKEN_FP8_FUSION=1: the producers of the dynamic per-token FP8 linears' inputs (fused norm + AdaLN for
-# qkv and fc1, rounded SwiGLU for fc2) emit (e4m3 rows, fp32 row scales) themselves, byte-identical to the separate
-# per-token quantizer they replace (kernels/ops/quantization/token_fp8_fused.py, test_token_fp8_fusion.py).
-_TOKEN_FP8_FUSION = os.environ.get("SGLANG_H3_TOKEN_FP8_FUSION", "0") == "1"
 
 # The GB10 delivery (SGLANG_H3_GB10_DELIVERY=1) carries the Ulysses exchange of its Sage attention over the Spark RDMA
 # head-group pipeline (ulysses_head_pipeline.hq_sage), which returns the out_proj operand (e4m3h) itself.
@@ -458,9 +454,11 @@ def _norm_rope_tables(rope_cache: tuple[torch.Tensor, torch.Tensor]) -> tuple[to
 
 
 def _accepts_token_fp8_input(linear: nn.Module) -> bool:
+    """The producers of a dynamic per-token FP8 linear's input (fused norm + AdaLN for qkv and fc1, rounded SwiGLU
+    for fc2) emit (e4m3 rows, fp32 row scales) themselves, byte-identical to the separate per-token quantizer they
+    replace (kernels/ops/quantization/token_fp8_fused.py, test_token_fp8_fusion.py)."""
     return (
-        _TOKEN_FP8_FUSION
-        and isinstance(linear, LinearBase)
+        isinstance(linear, LinearBase)
         and linear.quant_method is not None
         and getattr(linear, "tp_size", 1) == 1
         and linear.quant_method.accepts_token_fp8_input(linear)
@@ -543,7 +541,7 @@ class _ChainSlot:
 
 
 class _BlockChain:
-    """One pass of the block stack (SGLANG_H3_BLOCK_EPILOGUE_FUSION): a block hands
+    """One pass of the block stack (token-FP8 blocks): a block hands
     the next block its attention input, normalized and quantized in the same kernel
     as its own MLP gated residual. The next block takes it only when it is called
     with that very tensor, unmodified, in the same pass. The model publishes the
@@ -2239,8 +2237,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         """The attention takes its input as token FP8 and reads only the shape of the
         BF16 rows (no VDN hybrid branch, no gate compression)."""
         return (
-            envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
-            and not _accepts_mxfp8_input(self.attn.qkv_proj)
+            not _accepts_mxfp8_input(self.attn.qkv_proj)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and _accepts_token_fp8_input(self.attn.qkv_proj)
             and self.attn.hybrid is None
@@ -2307,8 +2304,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             # hybrid branch and its gate compression; otherwise only their shape
             # and device, for which the block input stands in.
             rows_unread = (
-                envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
-                and self.attn.hybrid is None
+                self.attn.hybrid is None
                 and self.attn.to_gate_compress is None
             )
             handed = (
@@ -2367,8 +2363,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 combined_indices,
                 allow_inplace=not self.preserve_input_for_cache_dit,
             )
-            if envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
-            and not _accepts_mxfp8_input(self.mlp.fc1)
+            if not _accepts_mxfp8_input(self.mlp.fc1)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and _accepts_token_fp8_input(self.mlp.fc1)
             else None
@@ -3845,8 +3840,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             stack = self._stack_blocks
             self._chain_slot.chain = (
                 _BlockChain(stack, block_adaln_params)
-                if envs.SGLANG_H3_BLOCK_EPILOGUE_FUSION
-                and all(type(block) is MiniMaxH3DiTBlock for block in stack)
+                if all(type(block) is MiniMaxH3DiTBlock for block in stack)
                 else None
             )
             try:

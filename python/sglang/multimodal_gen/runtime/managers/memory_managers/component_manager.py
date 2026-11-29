@@ -235,7 +235,7 @@ class ComponentResidencyManager:
             self._warmup_phase_key = "request:before-stage"
         self._validate_explicit_nonresident_components()
         if (
-            envs.SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE
+            current_platform.is_cuda()
             and not getattr(self, "_dropped_checkpoint_cache_after_load", False)
             and current_platform.device_shares_host_memory()
         ):
@@ -674,7 +674,7 @@ class ComponentResidencyManager:
             # One pool: every byte the caching allocator keeps reserved between
             # requests is page cache the next request's streamed encoder cannot use.
             torch.get_device_module().empty_cache()
-            if envs.SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE:
+            if current_platform.is_cuda():
                 self._drop_resident_checkpoint_cache()
             if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
                 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
