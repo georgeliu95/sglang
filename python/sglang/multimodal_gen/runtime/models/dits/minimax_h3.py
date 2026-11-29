@@ -44,10 +44,10 @@ from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
-    MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTConfig,
     minimax_h3_adaln_options,
+    minimax_h3_packed_sequence_alignment,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.cache.spectrum import (
@@ -2696,10 +2696,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # divide the *combined* sequence-parallel size, since ring adds an
         # outer row split on top of Ulysses's inner one (see forward()).
         sp_size = ulysses_size * ring_size
-        if MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT % sp_size:
+        alignment = minimax_h3_packed_sequence_alignment(ulysses_size)
+        if alignment % sp_size:
             raise ValueError(
                 "MiniMax H3 packed sequence alignment "
-                f"{MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT} must be divisible by "
+                f"{alignment} must be divisible by "
                 f"the combined sequence-parallel size {sp_size} "
                 f"(ulysses={ulysses_size} x ring={ring_size}). Choose degrees "
                 "whose product divides both the TP-local attention heads and "

@@ -10,6 +10,27 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
 
 MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT = 64
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
+_SPARK_RDMA_ULYSSES_SIZES = (2, 4, 8)
+
+
+def minimax_h3_packed_sequence_alignment(ulysses_size: int | None = None) -> int:
+    """Rows the packed sequence is padded to a multiple of (trailing padding; the used length is kept).
+
+    MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT (one Sage K group), except on the GB10 delivery's Spark RDMA head-group path
+    (SGLANG_H3_GB10_DELIVERY=1 with 2, 4 or 8 Ulysses ranks): that times the Ulysses size, so every rank's shard holds
+    whole 64-row groups. No Sage Q (32-row) or K (64-row) scale group then spans two ranks, and the QKV epilogue's
+    per-shard Q / K statistics replace FlashInfer's grouped abs-max passes. ulysses_size defaults to the server's
+    Ulysses degree.
+    """
+    if os.getenv("SGLANG_H3_GB10_DELIVERY") != "1":
+        return MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
+    if ulysses_size is None:
+        from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+        ulysses_size = get_global_server_args().ulysses_degree or 1
+    if ulysses_size not in _SPARK_RDMA_ULYSSES_SIZES:
+        return MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT
+    return MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT * ulysses_size
 
 
 class MiniMaxH3AdalnOnline(str, Enum):
@@ -309,5 +330,6 @@ __all__ = [
     "MINIMAX_H3_ADALN_MODALITY_NUM",
     "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT",
     "MiniMaxH3DiTArchConfig",
+    "minimax_h3_packed_sequence_alignment",
     "MiniMaxH3DiTConfig",
 ]
