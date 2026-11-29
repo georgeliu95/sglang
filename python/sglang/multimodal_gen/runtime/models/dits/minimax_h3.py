@@ -438,6 +438,22 @@ _TOKEN_FP8_FUSION = os.environ.get("SGLANG_H3_TOKEN_FP8_FUSION", "0") == "1"
 # The GB10 delivery (SGLANG_H3_GB10_DELIVERY=1) carries the Ulysses exchange of its Sage attention over the Spark RDMA
 # head-group pipeline (ulysses_head_pipeline.hq_sage), which returns the out_proj operand (e4m3h) itself.
 _SPARK_RDMA_ATTENTION = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+# (cos_sin_cache, positions, cos [rows, 48], sin [rows, 48]) of the last request: one H3 request shares one rope cache
+# across layers and steps. Held by identity, not address: a later request's cache can reuse the freed memory.
+_NORM_ROPE_TABLES: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+
+def _norm_rope_tables(rope_cache: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    """The QKV epilogue's FP32 cos / sin [rows, 48] for this rope cache (rotate-half over the first 96 head dims)."""
+    global _NORM_ROPE_TABLES
+    cos_sin_cache, positions = rope_cache
+    cached = _NORM_ROPE_TABLES
+    if cached is None or cached[0] is not cos_sin_cache or cached[1] is not positions:
+        rows = cos_sin_cache.index_select(0, positions).float()
+        half = rows.shape[-1] // 2
+        cached = (cos_sin_cache, positions, rows[:, :half].contiguous(), rows[:, half:].contiguous())
+        _NORM_ROPE_TABLES = cached
+    return cached[2], cached[3]
 
 
 def _accepts_token_fp8_input(linear: nn.Module) -> bool:
@@ -980,8 +996,12 @@ def _minimax_h3_attention_core_impl(
     subblock_sparse_query_block_mask: torch.Tensor | None = None,
     ring_active: bool = False,
     gate_compress: torch.Tensor | None = None,
+    kv_stats: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Dynamic varlen attention and Ulysses/Ring collectives.
+
+    ``kv_stats``: the Sage statistics the QKV epilogue already computed (MiniMaxH3Attention._qkv_norm_rope_projection),
+    for the Spark RDMA path; q/k are then already normalized and rotated.
 
     This is the narrow BCG break point: projections, normalization, RoPE,
     residuals, and MLPs remain captured while the dynamic packed attention
@@ -1015,6 +1035,7 @@ def _minimax_h3_attention_core_impl(
                 softmax_scale=attention.softmax_scale,
                 mask=subblock_sparse_query_block_mask,
                 layer_enabled=attention._attention_impl.layer_enabled,
+                kv_stats=kv_stats,
                 output="e4m3h",
             )
             # The out_proj operand itself (E4M3 data and one FP32 scale per 512 tokens x head), encoded where each
@@ -1304,6 +1325,7 @@ class MiniMaxH3Attention(nn.Module):
             self._install_qkv_weight_loader(arch)
         self.q_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         self.k_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
+        self._qkv_norm_weights: torch.Tensor | None = None  # [2, head_dim] FP32 for the QKV epilogue
         # cache width covers cos/sin for temporal, height, and width frequencies
         rope_dim = 6 * arch.rope_inv_freq_len
         # Not apply_qk_norm_rope: Q/K are [tokens, heads, head_dim] and the norms
@@ -1574,7 +1596,13 @@ class MiniMaxH3Attention(nn.Module):
             )
 
         total = x.shape[0]
-        qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
+        kv_stats = None
+        if self._qkv_epilogue_eligible(
+            x_prequant, rope_cache, ulysses_active=ulysses_active, ring_active=ring_active
+        ):
+            qkv, kv_stats = self._qkv_norm_rope_projection(x_prequant, rope_cache)
+        else:
+            qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_heads, self.head_dim)
@@ -1613,11 +1641,79 @@ class MiniMaxH3Attention(nn.Module):
             subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
             ulysses_active=ulysses_active,
             ring_active=ring_active,
+            kv_stats=kv_stats,
         )
         if isinstance(out, HeadScaledOperand):
             return self._out_proj_head_scaled(out)
         out, _ = self.out_proj(out)
         return out
+
+    def _qkv_epilogue_eligible(
+        self,
+        x_prequant: tuple[torch.Tensor, torch.Tensor] | None,
+        rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        ulysses_active: bool,
+        ring_active: bool,
+    ) -> bool:
+        """The QKV projection runs as the norm/RoPE/statistics epilogue GEMM (fp8_cute_mm_qkv_norm_rope): on the Spark
+        RDMA head-group path, with the producer's token-FP8 rows and the delivery's per-channel FP8 qkv_proj."""
+        if not (
+            _SPARK_RDMA_ATTENTION
+            and x_prequant is not None
+            and rope_cache is not None
+            and ulysses_active
+            and not ring_active
+            and self._use_fused_qknorm_rope
+            and self._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
+            and self.qkv_proj.bias is None
+            and self.qkv_proj.tp_size == 1
+        ):
+            return False
+        from sglang.kernels.ops.gemm.gb10_cute_fp8 import eligible
+
+        values, scales = x_prequant
+        weight = self.qkv_proj.weight
+        return eligible(values, weight, scales.reshape(-1), self.qkv_proj.weight_scale.reshape(-1), torch.bfloat16)
+
+    def _qkv_norm_rope_projection(
+        self, x_prequant: tuple[torch.Tensor, torch.Tensor], rope_cache: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+        """(qkv [rows, 3 * heads * head_dim] with normalized, rotated Q/K heads, kv_stats): the K column sums and V
+        column abs-max as [1, heads, head_dim] FP32, and Sage's Q 32-row group abs-max as [1, heads, slots] FP32 (None
+        when the shard is not 32-row aligned)."""
+        from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm_qkv_norm_rope
+
+        if self._qkv_norm_weights is None:
+            self._qkv_norm_weights = torch.stack(
+                [self.q_norm.weight.detach().float(), self.k_norm.weight.detach().float()]
+            ).contiguous()
+        values, scales = x_prequant
+        cos, sin = _norm_rope_tables(rope_cache)
+        qkv, partials, q_chunks = fp8_cute_mm_qkv_norm_rope(
+            values,
+            self.qkv_proj.weight,
+            scales.reshape(-1),
+            self.qkv_proj.weight_scale.reshape(-1).float(),
+            norm_weights=self._qkv_norm_weights,
+            cos=cos,
+            sin=sin,
+            heads=self.num_heads,
+            eps=self.q_norm.eps,
+        )
+        k_sum = partials[:, :, 0].sum(dim=0, keepdim=False)[None]
+        v_amax = partials[:, :, 1].amax(dim=0)[None]
+        rows = values.shape[0]
+        q_amax = None
+        if rows % 32 == 0:
+            # Every rank's shard starts on a 32-row group, so local group g is chunks 2g and 2g + 1; the trailing
+            # slot of FlashInfer's [1, heads, (rows + 62) // 32] layout is a straddling group that cannot occur here.
+            groups = rows // 32
+            # 1e-7: FlashInfer's floor for every group it touches (all-zero padding groups included).
+            grouped = q_chunks[: 2 * groups].view(groups, 2, self.num_heads, -1).amax(dim=(1, 3)).clamp_min(1e-7)
+            q_amax = torch.zeros((1, self.num_heads, (rows + 62) // 32), dtype=torch.float32, device=qkv.device)
+            q_amax[0, :, :groups] = grouped.t()
+        return qkv, (k_sum, v_amax, q_amax)
 
     def _out_proj_head_scaled(self, operand: HeadScaledOperand) -> torch.Tensor:
         """out_proj on the e4m3h operand: sglang's head-scaled CuTe GEMM with the layer's own per-channel E4M3
@@ -1652,10 +1748,15 @@ class MiniMaxH3Attention(nn.Module):
         subblock_sparse_query_block_mask: torch.Tensor | None,
         ulysses_active: bool,
         ring_active: bool,
+        kv_stats: tuple[torch.Tensor, ...] | None = None,
     ) -> torch.Tensor:
-        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
+        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim].
+
+        ``kv_stats``: the QKV epilogue already normalized and rotated q/k and computed the Sage statistics."""
         total = x.shape[0]
-        if rope_cache is None:
+        if kv_stats is not None:
+            pass
+        elif rope_cache is None:
             q, k = _apply_qk_norm(
                 q,
                 k,
@@ -1727,6 +1828,7 @@ class MiniMaxH3Attention(nn.Module):
             ulysses_active=ulysses_active,
             ring_active=ring_active,
             gate_compress=gate_compress,
+            kv_stats=kv_stats,
         )
         if isinstance(out, HeadScaledOperand):
             return out

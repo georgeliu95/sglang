@@ -170,3 +170,78 @@ def eligible(
         and sa.numel() == m
         and sb.numel() == n
     )
+
+
+_NORM_ROPE_DIM: Final = 48  # rotate-half pairs (dim i with i + 48) over the first 96 head dims
+
+
+def fp8_cute_mm_qkv_norm_rope(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    *,
+    norm_weights: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    heads: int,
+    eps: float,
+    k_minmax: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    """MiniMax-H3 QKV projection with the per-head q/k RMSNorm + RoPE and the Sage Q/K/V statistics in the epilogue.
+
+    a [M, K] E4M3 row-major with FP32 row scales sa [M]; b [K, N] E4M3 column-major with FP32 column scales sb [N],
+    N = 3 * heads * 128 (Q | K | V). norm_weights [2, 128] FP32 (q, k RMSNorm weights); cos / sin [M, 48] FP32.
+    Returns the BF16 [M, N] projection whose Q and K heads are normalized and rotated, and the FP32 partials
+    [ceil(M / 128) * 4, heads, 2, 128]: slot 0 K column sums, slot 1 V column abs-max, each over 32 rows of the
+    stored BF16 values, and the FP32 Q column abs-max per 16-row chunk [ceil(M / 128) * 8, heads, 128] (chunk c holds
+    rows 16c .. 16c + 15). Rows past M are not counted; callers' padding rows must be zero. With k_minmax, also the FP32
+    column max of k and of -k per 16-row chunk [ceil(M / 128) * 8, heads, 2, 128] (a fourth output).
+    """
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    from sglang.kernels.ops.gemm.gb10_cute_fp8_norm_rope_kernel import Sm120RowwiseGemmKernel
+
+    m, k = a.shape
+    n = b.shape[1]
+    if n != 3 * heads * HEAD_K or norm_weights.shape != (2, HEAD_K) or cos.shape != (m, _NORM_ROPE_DIM) or sin.shape != cos.shape:
+        raise ValueError("fp8_cute_mm_qkv_norm_rope: operand shapes do not match an H3 QKV projection")
+    c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    tiles = -(-m // 128)
+    kmm_words = tiles * 8 * heads * 2 * HEAD_K if k_minmax else 0
+    stats = torch.empty((tiles * 4 * heads * 2 + tiles * 8 * heads) * HEAD_K + kmm_words, dtype=torch.float32,
+                        device=a.device)
+    split = tiles * 4 * heads * 2 * HEAD_K
+    q_end = split + tiles * 8 * heads * HEAD_K
+    partials = stats[:split].view(tiles * 4, heads, 2, HEAD_K)
+    q_chunks = stats[split:q_end].view(tiles * 8, heads, HEAD_K)
+    raw = torch.empty((1, 1), dtype=torch.float32, device=a.device)
+    to_cute = lambda t, align=4: from_dlpack(t, assumed_align=align)
+    args = (
+        to_cute(a.unsqueeze(-1), 16), to_cute(b.T.unsqueeze(-1), 16), to_cute(c.unsqueeze(-1), 16), to_cute(raw),
+        to_cute(sa.reshape(m)), to_cute(sb.reshape(n)), to_cute(norm_weights), to_cute(cos), to_cute(sin),
+        cutlass.Int32(2 * heads * HEAD_K), cutlass.Float32(eps), to_cute(stats), cutlass.Int32(m),
+        cutlass.Int32(heads),
+    )  # fmt: skip
+    stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
+    key = (m, n, k, a.device.index or 0, "qkv_norm_rope_qstats", k_minmax)
+    compiled = _COMPILED.get(key)
+    if compiled is None:
+        # The configuration of the SV pipeline that shipped it: the epilogue needs 128x256 tiles of whole heads.
+        kernel = Sm120RowwiseGemmKernel(
+            cutlass.Float32, (128, 256, 64), 3, False, False, False, True, 8, 8, True, True, 1, 4, True, True,
+            mma_register_requirement=240, load_register_requirement=24, dedup_scale_loads=True,
+            epilogue_tile_n=32, defer_epilogue_drain=False, output_warp=True, physical_a_copy=False,
+            b_cache_evict_last=False, reuse_column_scales=False, specialize_output_state=False,
+            swizzle_along_m=False, prefetch_scales=False, stage_scales=False,
+            norm_rope=True, col_stats=True, hoist_nr=True, q_stats=True, k_minmax=k_minmax,
+        )  # fmt: skip
+        sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count
+        compiled = _COMPILED[key] = cute.compile(kernel, *args, sm_count, stream)
+    compiled(*args, stream)
+    if k_minmax:
+        return c, partials, q_chunks, stats[q_end:].view(tiles * 8, heads, 2, HEAD_K)
+    return c, partials, q_chunks
