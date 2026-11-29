@@ -142,7 +142,20 @@ class Sm120RowwiseGemmKernel:
         c_store_evict_first: bool = False,
         head_scales: bool = False,
         head_scale_rows: int = 1,
+        swiglu: bool = False,
     ):
+        # SwiGLU epilogue for fc1 with B's columns in [gate 32 | up 32] blocks: epilogue job (m, 2k) holds gate columns and
+        # job (m, 2k + 1) the matching up columns in the same registers of the same thread, which forms
+        # bf16(bf16(silu(g)) * u) (g, u the BF16 outputs the plain epilogue writes) itself. C is [M, N / 2] (256 x 96
+        # output tiles, 12 jobs); the raw operand receives per-row abs-max partials [M, 2 * N tiles] (one per N warp of a
+        # tile) for the per-token FP8 quantization that follows.
+        self.swiglu = swiglu
+        if swiglu:
+            assert tuple(tile_shape_mnk) == (256, 192, 64) and mma_warps == 8 and epilogue_tile_n == 32, "SwiGLU pairs 64x32 jobs of tile256x192x64, atom4x2"
+            assert dedup_scale_loads and not prefetch_scales and not reuse_column_scales, "SwiGLU loads each job's deduplicated scales"
+            assert not write_raw and not head_scales and not promote_each_tile, "The raw operand carries the SwiGLU row abs-max partials"
+        self.c_tile_mn = (tile_shape_mnk[0], tile_shape_mnk[1] // 2 if swiglu else tile_shape_mnk[1])
+        self.output_jobs = (self.c_tile_mn[0] // 64) * (self.c_tile_mn[1] // epilogue_tile_n)
         # A carries one FP32 scale per (head_scale_rows rows, 128 columns of K), e.g. per (512 tokens, attention
         # head), given as head_scale[K / 128, ceil(M / head_scale_rows)]. The scale cannot leave the K sum, so the
         # single accumulator is kept in units of the current K block's scale: entering K block h it is multiplied
@@ -722,7 +735,7 @@ class Sm120RowwiseGemmKernel:
         # (bM, bN, loopM, loopN, loopL)
         gC_mnl = cute.local_tile(
             mC_mnl,
-            cute.slice_(self.tile_shape_mnk, (None, None, 0)),
+            self.c_tile_mn,
             (None, None, None),
         )
 
@@ -768,7 +781,8 @@ class Sm120RowwiseGemmKernel:
         tCrA = tiled_mma.make_fragment_A(tCsA[None, None, None, 0])
         tCrB = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
 
-        tCgC = thr_mma.partition_C(gC_mnl)
+        # The accumulator covers the MMA tile; with SwiGLU, C's tile is half as wide.
+        tCgC = thr_mma.partition_C(cute.make_identity_tensor(self.tile_shape_mnk[:2]))
         acc_shape = tCgC.shape[:3]
         accumulators = cute.make_rmem_tensor(acc_shape, self.acc_dtype)
         if cutlass.const_expr(self.promote_each_tile):
@@ -1151,8 +1165,19 @@ class Sm120RowwiseGemmKernel:
                 epi_scales = {}
                 if cutlass.const_expr(self.stage_scales):
                     scale_pipeline.consumer_wait(scale_consumer_state)
+                epi_m_count = self.tile_shape_mnk[0] // 64
+                if cutlass.const_expr(self.swiglu):
+                    # Per row slot (M subtile m, row r of the thread's two): max |product| over this thread's columns.
+                    swiglu_row_amax = cute.make_rmem_tensor((2 * epi_m_count,), cutlass.Float32)
+                    swiglu_row_amax.fill(0.0)
 
                 for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                    # Accumulator jobs behind output job epi_idx: itself, or with SwiGLU gate job (m, 2k) and up job
+                    # (m, 2k + 1) (accumulator jobs are M-first: job (m, n) = m + 4n).
+                    src_jobs = [epi_idx]
+                    if cutlass.const_expr(self.swiglu):
+                        gate_job = epi_idx % epi_m_count + 2 * epi_m_count * (epi_idx // epi_m_count)
+                        src_jobs = [gate_job, gate_job + epi_m_count]
                     if cutlass.const_expr(self.epi_tile[1] == 64):
                         # R2S retile keeps 64x32 basic tiles in M-first order.
                         # Gather adjacent N tiles instead of adjacent flattened M tiles.
@@ -1169,7 +1194,11 @@ class Sm120RowwiseGemmKernel:
                         if cutlass.const_expr(self.prefetch_scales):
                             scale_job_begin = 0 if epi_idx == 0 else epi_idx + 1
                             scale_job_end = min(epi_idx + 2, epi_tile_num)
-                        for scale_job in cutlass.range_constexpr(scale_job_begin, scale_job_end):
+                        scale_jobs = list(range(scale_job_begin, scale_job_end))
+                        if cutlass.const_expr(self.swiglu):
+                            scale_jobs = src_jobs
+                        for scale_job_i in cutlass.range_constexpr(len(scale_jobs)):
+                            scale_job = scale_jobs[scale_job_i]
                             # Row scales are local; column scales may span four M subtiles.
                             job_scale_a = cute.make_rmem_tensor((2,), cutlass.Float32)
                             if cutlass.const_expr(self.reuse_column_scales):
@@ -1203,10 +1232,12 @@ class Sm120RowwiseGemmKernel:
                                         if col_global_n < cute.size(scale_b):
                                             job_scale_b[scale_n] = scale_b[col_global_n]
                             epi_scales[scale_job] = (job_scale_a, job_scale_b)
-                        epi_scale_a, epi_scale_b = epi_scales[epi_idx]
+                        epi_scale_a, epi_scale_b = epi_scales[src_jobs[0]]
+                        if cutlass.const_expr(self.swiglu):
+                            up_scale_b = epi_scales[src_jobs[1]][1]
                     # Copy from accumulators to D registers
                     for epi_v in cutlass.range_constexpr(size_tRS_rD):
-                        acc_idx = epi_idx * size_tRS_rD + epi_v
+                        acc_idx = src_jobs[0] * size_tRS_rD + epi_v
                         if cutlass.const_expr(self.epi_tile[1] == 64):
                             acc_idx = epi_acc_base + epi_v % 8 + 8 * epi_m_tiles * (epi_v // 8)
                         local_m, local_n = r2s_coords[acc_idx]
@@ -1228,6 +1259,24 @@ class Sm120RowwiseGemmKernel:
                                 sb = scale_b[global_n]
                         scaled_by_b = tRS_rAcc[acc_idx] * sb
                         tRS_rD[epi_v] = scaled_by_b * sa
+                        if cutlass.const_expr(self.swiglu):
+                            # The plain epilogue's BF16 gate and up values, then _silu_mul_fp8_kernel's rounded SwiGLU:
+                            # act = bf16(div_rn(g, 1 + expf(-g))), product = bf16(f32(act) * u).
+                            up_acc_idx = src_jobs[1] * size_tRS_rD + epi_v
+                            up_sb = up_scale_b[(epi_v % 2) + 2 * (epi_v // 4)]
+                            gate_v = tRS_rD[epi_v].to(cutlass.BFloat16).to(cutlass.Float32)
+                            up_v = (tRS_rAcc[up_acc_idx] * up_sb * sa).to(cutlass.BFloat16).to(cutlass.Float32)
+                            act = cute.math.div(
+                                gate_v,
+                                cutlass.Float32(1.0) + cute.math.exp(-gate_v),
+                                rounding=cute.math.RoundingMode.NEAREST_EVEN,
+                            ).to(cutlass.BFloat16).to(cutlass.Float32)
+                            product = (act * up_v).to(cutlass.BFloat16).to(cutlass.Float32)
+                            tRS_rD[epi_v] = product
+                            row_slot = 2 * (epi_idx % epi_m_count) + (epi_v // 2) % 2
+                            swiglu_row_amax[row_slot] = cute.arch.fmax(
+                                swiglu_row_amax[row_slot], cute.math.abs(product)
+                            )
 
                     # Type conversion
                     tRS_rD_out = cute.make_rmem_tensor(
@@ -1276,6 +1325,25 @@ class Sm120RowwiseGemmKernel:
                             # TMA wait_group is local to the issuing warp. All writers
                             # must observe its completion before reusing the next buffer.
                             self.epilog_sync_barrier.arrive_and_wait()
+
+                if cutlass.const_expr(self.swiglu):
+                    # The four lanes of a quad hold the same two rows of each M subtile: reduce across them, then
+                    # lane 0 of the quad writes the row's partial at column 2 * (N tile) + (N warp of the tile). MMA
+                    # warp w is (m, n) = (w % 4, w // 4) of the 4x2 atom layout; its 8-column atoms interleave with the
+                    # other N warp's, so the N warp comes from the warp index, not from a column.
+                    for swiglu_slot in cutlass.range_constexpr(2 * epi_m_count):
+                        swiglu_max = swiglu_row_amax[swiglu_slot]
+                        swiglu_max = cute.arch.fmax(swiglu_max, cute.arch.shuffle_sync_bfly(swiglu_max, offset=1))
+                        swiglu_max = cute.arch.fmax(swiglu_max, cute.arch.shuffle_sync_bfly(swiglu_max, offset=2))
+                        swiglu_row_amax[swiglu_slot] = swiglu_max
+                    if tidx % 4 == 0:
+                        for swiglu_slot in cutlass.range_constexpr(2 * epi_m_count):
+                            # Register 2r of job (m, 0) holds row r of M subtile m.
+                            swiglu_coord = r2s_coords[(swiglu_slot // 2) * size_tRS_rD + 2 * (swiglu_slot % 2)]
+                            swiglu_m = tile_coord_mnl[0] * self.tile_shape_mnk[0] + swiglu_coord[0]
+                            swiglu_col = 2 * tile_coord_mnl[1] + tidx // (self.atom_layout[0] * self.num_threads_per_warp)
+                            if swiglu_m < cute.size(scale_a):
+                                raw_output[swiglu_m, swiglu_col] = swiglu_row_amax[swiglu_slot]
 
                 if cutlass.const_expr(self.stage_scales):
                     # Every MMA thread passed the last job's named barrier, so all of this tile's LDS are done.
@@ -1537,11 +1605,12 @@ class Sm120RowwiseGemmKernel:
                         if output_has_pending:
                             if tidx == (self.num_mma_warps + 1) * self.num_threads_per_warp:
                                 output_store_pipeline.producer_tail()
-                                # Last job (23) of a tile: index 23 % S, phase (23 % 2S) // S.
+                                # Last job (J - 1) of a tile: index (J - 1) % S, phase ((J - 1) % 2S) // S.
+                                last_job = self.output_jobs - 1
                                 output_final_release_state = pipeline.PipelineState(
                                     self.epi_stage, cutlass.Int32(0),
-                                    cutlass.Int32(23 % self.epi_stage),
-                                    cutlass.Int32((23 % (2 * self.epi_stage)) // self.epi_stage),
+                                    cutlass.Int32(last_job % self.epi_stage),
+                                    cutlass.Int32((last_job % (2 * self.epi_stage)) // self.epi_stage),
                                 )
                                 output_pipeline.consumer_release(output_final_release_state)
                     else:
@@ -1677,7 +1746,7 @@ class Sm120RowwiseGemmKernel:
         :rtype: tuple[int, int, int]
         """
 
-        c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
+        c_shape = self.c_tile_mn
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = self.cluster_shape_mnk

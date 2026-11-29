@@ -38,7 +38,8 @@ _COMPILED: Final[dict[tuple[int, int, int, int, _Variant], object]] = {}
 
 
 def _compile(
-    a, b, c, raw, sa, sb, ratio, variant: _Variant, sm_count: int, stream, head_scale_rows: int = 0
+    a, b, c, raw, sa, sb, ratio, variant: _Variant, sm_count: int, stream, head_scale_rows: int = 0,
+    swiglu: bool = False,
 ) -> object:
     import cutlass
     import cutlass.cute as cute
@@ -55,6 +56,7 @@ def _compile(
         swizzle_along_m=variant.along_m, prefetch_scales=False,
         stage_scales=variant.stage_scales,
         head_scales=head_scale_rows > 0, head_scale_rows=max(head_scale_rows, 1),
+        swiglu=swiglu,
     )  # fmt: skip
     return cute.compile(kernel, a, b, c, raw, sa, sb, ratio, sm_count, stream)
 
@@ -88,6 +90,59 @@ def fp8_cute_mm(
         )
     compiled(cute_a, cute_b, cute_c, raw, cute_sa, cute_sb, raw, stream)
     return c
+
+
+SWIGLU_BLOCK: Final = 32  # gate / up columns per interleaved block (one 64x32 epilogue job each)
+SWIGLU_TILE_N: Final = 192  # B columns per CTA tile: three [gate | up] blocks, 96 output columns
+
+
+def swiglu_interleave_order(n: int, device: torch.device) -> torch.Tensor:
+    """Row order of fc1's [gate; up] weight ([N, K], N = 2H) for fp8_cute_mm_swiglu: blocks of 32 gate rows, each
+    followed by the 32 up rows of the same hidden columns. weight[order] (and weight_scale[order]) is the layout."""
+    hidden = n // 2
+    block = torch.arange(hidden // SWIGLU_BLOCK, device=device)[:, None] * SWIGLU_BLOCK
+    lane = torch.arange(SWIGLU_BLOCK, device=device)[None, :]
+    return torch.stack([block + lane, hidden + block + lane], dim=1).reshape(n)
+
+
+def swiglu_partial_columns(n: int) -> int:
+    """Columns of fp8_cute_mm_swiglu's row abs-max partials: two per 192-column tile of B."""
+    return 2 * -(-n // SWIGLU_TILE_N)
+
+
+def fp8_cute_mm_swiglu(
+    a: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """fc1 + rounded SwiGLU: b [K, N] column-major and sb [N] in swiglu_interleave_order. Returns the BF16 products
+    [M, N / 2] (bf16(bf16(silu(g)) * u) of fp8_cute_mm's BF16 gate / up outputs, as _silu_mul_fp8_kernel forms them)
+    and per-row abs-max partials of those products [M, swiglu_partial_columns(N)] (FP32, max over them = row abs-max)."""
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.runtime import from_dlpack
+
+    m, k = a.shape
+    n = b.shape[1]
+    if n % (2 * SWIGLU_BLOCK):
+        raise ValueError("N must be whole [gate | up] blocks")
+    variant = _VARIANTS[(n, k)]
+    c = torch.empty((m, n // 2), dtype=torch.bfloat16, device=a.device)
+    partials = torch.empty((m, swiglu_partial_columns(n)), dtype=torch.float32, device=a.device)
+    cute_a = from_dlpack(a.unsqueeze(-1), assumed_align=16)
+    cute_b = from_dlpack(b.T.unsqueeze(-1), assumed_align=16)
+    cute_c = from_dlpack(c.unsqueeze(-1), assumed_align=16)
+    cute_sa = from_dlpack(sa.reshape(m), assumed_align=4)
+    cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
+    cute_partials = from_dlpack(partials, assumed_align=4)
+    ratio = from_dlpack(torch.empty((1, 1), device=a.device), assumed_align=4)
+    stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
+    key = (m, n, k, a.device.index or 0, variant, "swiglu")
+    compiled = _COMPILED.get(key)
+    if compiled is None:
+        sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count
+        compiled = _COMPILED[key] = _compile(
+            cute_a, cute_b, cute_c, cute_partials, cute_sa, cute_sb, ratio, variant, sm_count, stream, swiglu=True
+        )
+    compiled(cute_a, cute_b, cute_c, cute_partials, cute_sa, cute_sb, ratio, stream)
+    return c, partials
 
 
 HEAD_K: Final = 128  # columns of K per A scale block (one attention head)

@@ -493,6 +493,37 @@ def _modulate_rmsnorm_token_fp8(
     return y, (q, s)
 
 
+def _fc1_swiglu_token_fp8(
+    fc1: nn.Module, x: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """silu_mul_fp8(fc1(x)) for token-FP8 x through fc1's SwiGLU-epilogue GEMM: (e4m3 rows, fp32 row scales), same
+    bytes. On first use fc1.weight / weight_scale rows are reordered in place (swiglu_interleave_order); a later call
+    the GEMM does not take runs the plain linear and undoes the order. None when fc1 was never reordered and this call
+    is not eligible."""
+    from sglang.kernels.ops.gemm import gb10_cute_fp8 as g
+    from sglang.kernels.ops.quantization.token_fp8_fused import quantize_rows_by_partials_fp8, silu_mul_fp8
+
+    values, scales = x
+    weight, weight_scale = fc1.weight, fc1.weight_scale
+    reordered = getattr(fc1, "_sgl_swiglu_reordered", False)
+    if not g.eligible(values, weight, scales, weight_scale, torch.bfloat16):
+        if not reordered:
+            return None
+        hidden, _ = fc1(x)
+        rows = hidden.shape[0]
+        blocks = hidden.view(rows, -1, 2, g.SWIGLU_BLOCK)
+        return silu_mul_fp8(torch.cat([blocks[:, :, 0].reshape(rows, -1), blocks[:, :, 1].reshape(rows, -1)], dim=1))
+    if not reordered:
+        order = g.swiglu_interleave_order(weight.shape[1], weight.device)
+        rows_view = weight.T  # [N, K], the contiguous storage
+        rows_view.copy_(rows_view[order])
+        flat_scale = weight_scale.view(-1)
+        flat_scale.copy_(flat_scale[order])
+        fc1._sgl_swiglu_reordered = True
+    products, partials = g.fp8_cute_mm_swiglu(values, weight, scales, weight_scale)
+    return quantize_rows_by_partials_fp8(products, partials)
+
+
 def _tensor_version(x: torch.Tensor) -> int | None:
     """The tensor's in-place version counter; None for inference tensors (inference
     mode keeps none, and nothing between two blocks writes their input there)."""
@@ -1893,6 +1924,16 @@ class MiniMaxH3MLP(nn.Module):
                 torch.mps.synchronize()
                 torch.mps.empty_cache()
             return out
+        if (
+            isinstance(x, tuple)
+            and not self.reuse_fc1_activation
+            and _accepts_token_fp8_input(self.fc1)
+            and _accepts_token_fp8_input(self.fc2)
+        ):
+            token = _fc1_swiglu_token_fp8(self.fc1, x)
+            if token is not None:
+                out, _ = self.fc2(token)
+                return out
         hidden, _ = self.fc1(x)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))

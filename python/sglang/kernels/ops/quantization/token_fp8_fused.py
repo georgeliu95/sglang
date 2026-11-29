@@ -151,6 +151,23 @@ def _silu_mul_fp8_kernel(q_ptr, s_ptr, x_ptr, HIDDEN: tl.constexpr, BLOCK: tl.co
     tl.store(s_ptr + row, s)
 
 
+@triton.jit
+def _quantize_rows_by_partials_kernel(
+    q_ptr, s_ptr, x_ptr, p_ptr, P_COLS: tl.constexpr, P_BLOCK: tl.constexpr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr
+):
+    """_quantize_row on BF16 rows whose abs-max is the max of the row's partials (computed by the producer)."""
+    row = tl.program_id(0).to(tl.int64)
+    pc = tl.arange(0, P_BLOCK)
+    amax = tl.max(tl.load(p_ptr + row * P_COLS + pc, mask=pc < P_COLS, other=0.0), axis=0)
+    scale, inv = _token_scale_inv(amax)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+    v = tl.load(x_ptr + row * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
+    q = tl.maximum(tl.minimum(v * inv, 448.0), -448.0).to(tl.float8e4nv)
+    tl.store(q_ptr + row * HIDDEN + cols, q, mask=mask)
+    tl.store(s_ptr + row, scale)
+
+
 def can_use_rmsnorm_indexed_scale_shift_fp8(x, weight, shift, scale, indices) -> bool:
     return (
         x.is_cuda
@@ -291,11 +308,29 @@ def silu_mul_fp8(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, s
 
 
+def quantize_rows_by_partials_fp8(
+    rows_bf16: torch.Tensor, partials: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """rows_bf16 [T, F] BF16 and partials [T, P] FP32 with max over a row's partials = that row's abs-max (e.g.
+    fp8_cute_mm_swiglu's) -> (e4m3 [T, F], fp32 scales [T, 1]): silu_mul_fp8's quantization of the same rows."""
+    rows, hidden = rows_bf16.shape
+    q = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn, device=rows_bf16.device)
+    s = torch.empty((rows, 1), dtype=torch.float32, device=rows_bf16.device)
+    block = triton.next_power_of_2(hidden)
+    with torch.get_device_module().device(rows_bf16.device):
+        _quantize_rows_by_partials_kernel[(rows,)](
+            q, s, rows_bf16, partials, P_COLS=partials.shape[1], P_BLOCK=triton.next_power_of_2(partials.shape[1]),
+            HIDDEN=hidden, BLOCK=block, num_warps=16 if block >= 8192 else 8,
+        )
+    return q, s
+
+
 __all__ = [
     "can_use_gate_rmsnorm_indexed_scale_shift_fp8",
     "gate_rmsnorm_indexed_scale_shift_fp8",
     "can_use_rmsnorm_indexed_scale_shift_fp8",
     "can_use_silu_mul_fp8",
+    "quantize_rows_by_partials_fp8",
     "rmsnorm_indexed_scale_shift_fp8",
     "silu_mul_fp8",
 ]
