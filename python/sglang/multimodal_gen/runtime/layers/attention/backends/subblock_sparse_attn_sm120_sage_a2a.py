@@ -109,6 +109,49 @@ class _SparseSageA2ACompute:
             return False
         return get_forward_context().current_timestep >= self.schedule.skip_first_steps
 
+    def attend_cake(
+        self,
+        *,
+        cq: torch.Tensor,
+        ck: torch.Tensor,
+        cv: torch.Tensor,
+        cqs: torch.Tensor,
+        cks: torch.Tensor,
+        v_scale: torch.Tensor,
+        out: torch.Tensor,
+        softmax_scale: float,
+    ) -> None:
+        """The fused path of __call__ from operands already in CAKE layout (the local Sage quantizer's output:
+        Q/K [B, H, S, D] int8, V [B, H, D, ceil(S / 64) * 64] FP8, Q scales [B, H, ceil(S / 128) * 4], K scales
+        [B, H, ceil(S / 64)]), so no NHD round trip and no pack_cake_operands; writes out [B, S, H, D]."""
+        from .subblock_sparse.sage_a2a_kernels import (
+            mixed_row_indices,
+            route_prequantized,
+            static_metadata,
+            write_cake_output,
+        )
+
+        batch, heads, seq_len, _ = cq.shape
+        num_blocks = -(-seq_len // BLOCK)
+        block_sizes, index = static_metadata(batch, heads, seq_len, cq.device)
+        topk, block_counts = num_blocks, None
+        if self._route_this_step(seq_len):
+            # Routing reads Q / K by strides: head-major views of the CAKE operands.
+            index, topk = route_prequantized(
+                cq.permute(0, 2, 1, 3), ck.permute(0, 2, 1, 3), cks, seq_len,
+                self.schedule.n_q, self.schedule.n_k, self.schedule.sparsity, softmax_scale,
+            )
+            if self.query_block_mask is not None:
+                index, block_counts = mixed_row_indices(index, self.query_block_mask, num_blocks)
+                topk = num_blocks
+        kernel = load_bsa_attn_sm120_blk64_sage_fwd()
+        attn = kernel(
+            cq, ck, cv, cqs, cks, v_scale, index, topk, out=torch.empty_like(cq, dtype=torch.bfloat16),
+            block_sizes=block_sizes, q2k_block_nums=block_counts, softmax_scale=softmax_scale,
+            uniform_block_count=block_counts is None, contiguous_block_indices=False, backend="cake",
+        )
+        write_cake_output(attn, out, seq_len, seq_len)
+
     def __call__(
         self,
         *,

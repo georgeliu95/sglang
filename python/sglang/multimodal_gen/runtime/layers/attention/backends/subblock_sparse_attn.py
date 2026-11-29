@@ -560,17 +560,23 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
         v: torch.Tensor,
         *,
         sparse_query_block_mask: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Q ``[1, Sq, H, 128]`` against K/V ``[1, Sk, H, 128]``."""
+        """Q ``[1, Sq, H, 128]`` against K/V ``[1, Sk, H, 128]``; written into ``out`` when given."""
         block_pairs = -(-q.shape[1] // SUBBLOCK_SPARSE_BLOCK_SIZE) * -(
             -k.shape[1] // SUBBLOCK_SPARSE_BLOCK_SIZE
         )
         heads_per_call = max(1, _MAX_ROUTED_BLOCK_PAIRS // block_pairs)
         if q.shape[2] <= heads_per_call:
-            return self._sparse_attention_heads(
+            result = self._sparse_attention_heads(
                 q, k, v, sparse_query_block_mask=sparse_query_block_mask
             )
-        out = torch.empty_like(q)
+            if out is None:
+                return result
+            out.copy_(result)
+            return out
+        if out is None:
+            out = torch.empty_like(q)
         for start in range(0, q.shape[2], heads_per_call):
             heads = slice(start, start + heads_per_call)
             out[:, :, heads] = self._sparse_attention_heads(
@@ -749,15 +755,16 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                     if (start, stop) == segments[0]
                     else None
                 )
-                seg_out = self._sparse_attention(
+                # Written in place: no [S, H, D] copy of the segment's result.
+                self._sparse_attention(
                     q_seg,
                     k_seg,
                     v_seg,
                     sparse_query_block_mask=sparse_query_block_mask,
+                    out=out[start:stop].unsqueeze(0),
                 )
             else:
-                seg_out = self._dense_segment(q_seg, k_seg, v_seg)
-            out[start:stop] = seg_out[0]
+                out[start:stop] = self._dense_segment(q_seg, k_seg, v_seg)[0]
         return out
 
     def _dense_segment(
