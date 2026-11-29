@@ -111,6 +111,9 @@ def _score_kernel(
 
 
 BLK_M = BLK_N = 128  # score tile; must hold whole blocks, so a multiple of n_q and n_k
+# GB10 (sm_12x): its 128 x 128 tile needs 64 KB of shared memory, one program per SM, so nothing hides the loads; 64 x 64
+# measured 38 vs 48 us for one H3 head (S=37765, n_q = n_k = 4) with bitwise-equal scores (tiles split M and N only).
+_GB10_BLK = 64
 
 
 def fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid):
@@ -125,7 +128,8 @@ def fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid):
     L, M, D = qp.shape
     N = kp.shape[1]
     Mout, Nout = out.shape[1], out.shape[2]
-    grid = (triton.cdiv(M, BLK_M), triton.cdiv(N, BLK_N), L)
+    blk_m = blk_n = _GB10_BLK if torch.cuda.get_device_capability(qp.device)[0] == 12 else BLK_M
+    grid = (triton.cdiv(M, blk_m), triton.cdiv(N, blk_n), L)
     _score_kernel[grid](
         qp,
         kp,
@@ -142,8 +146,8 @@ def fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid):
         n_valid,
         Nout,
         Mout,
-        BLK_M=BLK_M,
-        BLK_N=BLK_N,
+        BLK_M=blk_m,
+        BLK_N=blk_n,
         NK=n_k,
         NQR=n_q,
         D=D,
