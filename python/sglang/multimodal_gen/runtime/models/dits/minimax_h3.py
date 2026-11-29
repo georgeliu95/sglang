@@ -1015,6 +1015,7 @@ def _minimax_h3_local_e4m3h(
     v,
     cu_seqlens_host: tuple[int, ...],
     query_block_mask: torch.Tensor | None,
+    kv_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> "HeadScaledOperand | None":
     """One GPU under the GB10 delivery: the first packed document (H3's joint sequence) through the Sage path with the
     attention writing E4M3 rows of all heads into the out_proj operand; the short documents after it (H3's padding
@@ -1049,7 +1050,7 @@ def _minimax_h3_local_e4m3h(
     table = torch.tensor([[data.data_ptr()], [heads * dim], [0]], dtype=torch.int64)
     v_scale = impl.sparse_attention_e4m3(
         q[:used].unsqueeze(0), k[:used].unsqueeze(0), v[:used].unsqueeze(0),
-        sparse_query_block_mask=query_block_mask, out_e4m3=(table, used),
+        sparse_query_block_mask=query_block_mask, out_e4m3=(table, used), kv_stats=kv_stats,
     )
     # The epilogue quantized head h with 448 / (2.25 max_d v_scale[h]); its consumer scale, same IEEE operations as
     # ulysses_head_pipeline's block scales: (2.25 max_d v_scale[h]) / 448 for every 512-row block.
@@ -1139,8 +1140,10 @@ def _minimax_h3_attention_core_impl(
         and cu_seqlens_host is not None
         and attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
     ):
+        # The QKV epilogue's K sums / V abs-max over the joint sequence's live rows (see _qkv_norm_rope_projection).
         operand = _minimax_h3_local_e4m3h(
-            attention, q, k, v, cu_seqlens_host, subblock_sparse_query_block_mask
+            attention, q, k, v, cu_seqlens_host, subblock_sparse_query_block_mask,
+            kv_stats=kv_stats[:2] if kv_stats is not None else None,
         )
         if operand is not None:
             return operand
@@ -1702,7 +1705,15 @@ class MiniMaxH3Attention(nn.Module):
         if self._qkv_epilogue_eligible(
             x_prequant, rope_cache, ulysses_active=ulysses_active, ring_active=ring_active
         ):
-            qkv, kv_stats = self._qkv_norm_rope_projection(x_prequant, rope_cache, k_extremes=ulysses_active)
+            # One GPU: H3 packs the joint sequence first, then padding; its K / V statistics cover the live rows only.
+            live_rows = (
+                cu_seqlens_host[1]
+                if not ulysses_active and cu_seqlens_host is not None and len(cu_seqlens_host) == 3
+                else None
+            )
+            qkv, kv_stats = self._qkv_norm_rope_projection(
+                x_prequant, rope_cache, k_extremes=ulysses_active, live_rows=live_rows
+            )
         else:
             qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
@@ -1784,6 +1795,7 @@ class MiniMaxH3Attention(nn.Module):
         rope_cache: tuple[torch.Tensor, torch.Tensor],
         *,
         k_extremes: bool,
+        live_rows: int | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """(qkv [rows, 3 * heads * head_dim] with normalized, rotated Q/K heads, kv_stats): the K column sums and V
         column abs-max as [1, heads, head_dim] FP32, Sage's Q 32-row group abs-max as [1, heads, slots] FP32 (None
@@ -1813,8 +1825,17 @@ class MiniMaxH3Attention(nn.Module):
             k_minmax=k_minmax,
         )
         qkv, partials, q_chunks = out[:3]
-        k_sum = partials[:, :, 0].sum(dim=0, keepdim=False)[None]
-        v_amax = partials[:, :, 1].amax(dim=0)[None]
+        heads = self.num_heads
+        if live_rows is not None and live_rows < rows:
+            # K sums / V abs-max of the live rows only (H3's padding rows are not zero): the partials of the 128-row
+            # tiles below live_rows (a warp's 32 rows need not be contiguous), then the rest of the live rows directly.
+            full = live_rows // 128
+            kv = qkv[full * 128 : live_rows, heads * self.head_dim :].view(-1, 2, heads, self.head_dim).float()
+            k_sum = (partials[: full * 4, :, 0].sum(dim=0) + kv[:, 0].sum(dim=0))[None]
+            v_amax = torch.maximum(partials[: full * 4, :, 1].amax(dim=0), kv[:, 1].abs().amax(dim=0))[None]
+        else:
+            k_sum = partials[:, :, 0].sum(dim=0, keepdim=False)[None]
+            v_amax = partials[:, :, 1].amax(dim=0)[None]
         q_amax = None
         if rows % 32 == 0:
             # Every rank's shard starts on a 32-row group, so local group g is chunks 2g and 2g + 1; the trailing

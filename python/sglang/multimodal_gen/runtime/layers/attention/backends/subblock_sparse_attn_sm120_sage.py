@@ -14,6 +14,34 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_att
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 
+def _quantize_sage_kv_with_stats(k, v, k_sum, v_amax):
+    """FlashInfer's quantize_sage_kv_sm120 on BHSD views with the K column sums / V column abs-max [1, H, D] given (the
+    QKV epilogue's, over the live rows), so its statistics kernels do not run: k_mean = bf16(k_sum / S) and v_scale =
+    max(v_amax, 1e-7) / 2.25 as its finalize kernel computes them, then its _quantize_sage_kv_kernel."""
+    import sys
+
+    import triton
+
+    module = sys.modules[load_quantize_sage_qkv_sm120().__module__]
+    batch, heads, seqlen_k, head_dim = k.shape
+    padded = triton.cdiv(seqlen_k, module.SAGE_K_BLOCK_SIZE) * module.SAGE_K_BLOCK_SIZE
+    blocks = padded // module.SAGE_K_BLOCK_SIZE
+    k_int8 = torch.empty(tuple(k.shape), dtype=torch.int8, device=k.device)
+    v_fp8 = torch.empty((batch, heads, head_dim, padded), dtype=torch.float8_e4m3fn, device=k.device)
+    k_scale = torch.empty((batch, heads, blocks), dtype=torch.float32, device=k.device)
+    k_mean = (k_sum.float() / seqlen_k).to(torch.bfloat16).contiguous()
+    v_scale = (v_amax.float().clamp_min(1.0e-7) / module.SAGE_V_SCALE_MAX).contiguous()
+    module._quantize_sage_kv_kernel[(blocks, heads, batch)](
+        k, v, k_mean, v_scale, k_int8, v_fp8, k_scale,
+        k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1), v.stride(2),
+        k_mean.stride(0), k_mean.stride(1), v_scale.stride(0), v_scale.stride(1),
+        k_int8.stride(0), k_int8.stride(1), k_int8.stride(2), v_fp8.stride(0), v_fp8.stride(1), v_fp8.stride(2),
+        k_scale.stride(0), k_scale.stride(1), seqlen_k, batch,
+        HEAD_DIM=head_dim, BLOCK_SIZE=module.SAGE_K_BLOCK_SIZE, num_warps=8,
+    )
+    return k_int8, v_fp8, k_scale, v_scale
+
+
 class SubBlockSparseSageAttentionSM120Backend(SubBlockSparseAttentionBackend):
     @staticmethod
     def get_enum():
@@ -34,14 +62,22 @@ class SubBlockSparseSageAttentionSM120Impl(SubBlockSparseAttentionImpl):
             and not self.causal
         )
 
-    def sparse_attention_e4m3(self, q, k, v, *, sparse_query_block_mask, out_e4m3) -> torch.Tensor:
+    def sparse_attention_e4m3(self, q, k, v, *, sparse_query_block_mask, out_e4m3, kv_stats=None) -> torch.Tensor:
         """The direct path with the attention epilogue writing E4M3 rows (gb10_sage_cake_attn's out_e4m3 = (table,
-        shard)) instead of BF16; returns the V scales [1, H, 128] the epilogue scaled each head with."""
+        shard)) instead of BF16; returns the V scales [1, H, 128] the epilogue scaled each head with. kv_stats = (K
+        column sums, V column abs-max) [1, H, D] over these rows replace the quantizer's own statistics pass."""
+        import sys
+
         from .subblock_sparse_attn_sm120_sage_a2a import _SparseSageA2ACompute
 
-        qi, ki, vf, qs, ks, vs = load_quantize_sage_qkv_sm120()(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-        )
+        if kv_stats is None:
+            qi, ki, vf, qs, ks, vs = load_quantize_sage_qkv_sm120()(
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            )
+        else:
+            module = sys.modules[load_quantize_sage_qkv_sm120().__module__]
+            qi, qs = module.quantize_sage_q_sm120(q.transpose(1, 2))
+            ki, vf, ks, vs = _quantize_sage_kv_with_stats(k.transpose(1, 2), v.transpose(1, 2), *kv_stats)
         _SparseSageA2ACompute(
             self.schedule, sparse_query_block_mask, self.layer_enabled
         ).attend_cake(
