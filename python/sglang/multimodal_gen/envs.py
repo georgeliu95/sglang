@@ -57,7 +57,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: int = 128
     SGLANG_H3_NCCL_FREE: bool = False
     SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
-    SGLANG_H3_SPARK_GATHER_SLICE_MIB: int = 8
     SGLANG_H3_BLOCK_EPILOGUE_FUSION: bool = False
     SGLANG_H3_VAE_TILE_FP16: str | None = None
     SGLANG_H3_TEXT_ENCODER_PP: bool = False
@@ -407,12 +406,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 2 x (world - 1) + 2 ports from here, in creation order on every rank).
     "SGLANG_H3_SPARK_COLLECTIVES_PORT": _lazy_int(
         "SGLANG_H3_SPARK_COLLECTIVES_PORT", 20901
-    ),
-    # The spark_rdma AllGathers move bytes in slices of this many MiB per rank
-    # through one communicator per set of ranks: its registered host staging
-    # is bounded by the slice size whatever the tensor size.
-    "SGLANG_H3_SPARK_GATHER_SLICE_MIB": _lazy_int(
-        "SGLANG_H3_SPARK_GATHER_SLICE_MIB", 8
     ),
     # MiniMax H3 DiT block, token-FP8 path: the attention's gated residual and
     # the MLP's RMSNorm + AdaLN + per-token FP8 quantization run as one kernel,
