@@ -399,8 +399,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Gloo CPU group), and the step-cache similarity scalars and the audio
     # payload broadcast go over Gloo. Any other device-group collective on a CUDA
     # tensor raises. spark_rdma is checked at startup on every rank; a failure
-    # stops the server (no fallback). Needs SGLANG_H3_RDMA_STATS=rdma and a 2-,
-    # 4- or 8-rank world.
+    # stops the server (no fallback). Needs SGLANG_H3_GB10_DELIVERY=1 (the
+    # attention exchange on spark_rdma) and a 2-, 4- or 8-rank world.
     "SGLANG_H3_NCCL_FREE": _lazy_bool("SGLANG_H3_NCCL_FREE"),
     # First TCP port of the spark_rdma collectives' communicators (each takes
     # 2 x (world - 1) + 2 ports from here, in creation order on every rank).

@@ -231,20 +231,13 @@ def check_transport() -> None:
 
 
 def check_environment() -> None:
-    """SGLANG_H3_NCCL_FREE needs the attention exchange and the Sage statistics on
-    spark_rdma too; otherwise they would run as device collectives on Gloo groups."""
+    """SGLANG_H3_NCCL_FREE needs the attention exchange (with its Sage statistics) on
+    spark_rdma too, i.e. the GB10 delivery's Spark RDMA head-group path; otherwise it
+    would run as device collectives on Gloo groups."""
     import os
 
-    missing = [
-        f"{key}={want}"
-        for key, want, default in (
-            ("SGLANG_H3_RDMA_OVERLAP", "1", "0"),
-            ("SGLANG_H3_RDMA_STATS", "rdma", "nccl"),
-        )
-        if os.environ.get(key, default) != want
-    ]
-    if missing:
-        raise RuntimeError(f"SGLANG_H3_NCCL_FREE requires {', '.join(missing)}")
+    if os.environ.get("SGLANG_H3_GB10_DELIVERY") != "1":
+        raise RuntimeError("SGLANG_H3_NCCL_FREE requires SGLANG_H3_GB10_DELIVERY=1")
 
 
 def preflight(coordinator: "GroupCoordinator") -> None:

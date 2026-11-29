@@ -435,6 +435,10 @@ def _accepts_mxfp8_input(linear: nn.Module) -> bool:
 # per-token quantizer they replace (kernels/ops/quantization/token_fp8_fused.py, test_token_fp8_fusion.py).
 _TOKEN_FP8_FUSION = os.environ.get("SGLANG_H3_TOKEN_FP8_FUSION", "0") == "1"
 
+# The GB10 delivery (SGLANG_H3_GB10_DELIVERY=1) carries the Ulysses exchange of its Sage attention over the Spark RDMA
+# head-group pipeline (ulysses_head_pipeline.hq_sage), which returns the out_proj operand (e4m3h) itself.
+_SPARK_RDMA_ATTENTION = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+
 
 def _accepts_token_fp8_input(linear: nn.Module) -> bool:
     return (
@@ -987,7 +991,7 @@ def _minimax_h3_attention_core_impl(
     _minimax_h3_bind_attention_backend(attention, q.dtype)
 
     if (
-        os.environ.get("SGLANG_H3_RDMA_OVERLAP") == "1"
+        _SPARK_RDMA_ATTENTION
         and q.dtype == torch.bfloat16
         and ulysses_active
         and not ring_active
@@ -1011,15 +1015,12 @@ def _minimax_h3_attention_core_impl(
                 softmax_scale=attention.softmax_scale,
                 mask=subblock_sparse_query_block_mask,
                 layer_enabled=attention._attention_impl.layer_enabled,
+                output="e4m3h",
             )
-            if isinstance(out, tuple):
-                # SGLANG_H3_RDMA_OUTPUT=e4m3h: the out_proj operand itself (E4M3 data and one FP32 scale per
-                # 512 tokens x head), encoded where each head was attended; MiniMaxH3Attention.forward runs
-                # the head-scaled GEMM. Valid until the next attention layer's exchange.
-                if os.environ.get("SGLANG_H3_RDMA_OUTPUT") != "e4m3h":
-                    raise ValueError("MiniMax-H3 consumes only the e4m3h Spark RDMA operand")
-                return HeadScaledOperand(*out)
-            return out
+            # The out_proj operand itself (E4M3 data and one FP32 scale per 512 tokens x head), encoded where each
+            # head was attended; MiniMaxH3Attention.forward runs the head-scaled GEMM. Valid until the next attention
+            # layer's exchange.
+            return HeadScaledOperand(*out)
 
     if ulysses_active and not ring_active and gate_compress is None:
         out = _minimax_h3_pipelined_dense_attention(

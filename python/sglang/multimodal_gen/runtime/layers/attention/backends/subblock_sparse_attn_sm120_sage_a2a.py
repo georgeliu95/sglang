@@ -356,7 +356,7 @@ def _nccl_sage_transport(group, shape, dtype, device):
     if nccl_free():
         raise RuntimeError(
             "SGLANG_H3_NCCL_FREE: the NCCL Sage A2A transport was requested; the "
-            "Spark RDMA hook (SGLANG_H3_RDMA_OVERLAP=1) must carry the Ulysses exchange"
+            "Spark RDMA head-group path (SGLANG_H3_GB10_DELIVERY=1) must carry the Ulysses exchange"
         )
     from flashinfer.comm import UlyssesCommunicator
     from sglang.multimodal_gen.runtime.distributed.device_communicators.flashinfer_ulysses_a2a import (
