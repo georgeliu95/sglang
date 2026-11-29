@@ -43,7 +43,8 @@ def dump(tag: str) -> None:
         _marks.clear()
     if not marks:
         return
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     rank = "?"
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         rank = str(torch.distributed.get_rank())
