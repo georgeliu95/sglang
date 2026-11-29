@@ -92,7 +92,9 @@ def _pipeline_stage(num_layers: int) -> "_PipelineStage | None":
     also the token embedding and the vision tower); an encode passes the hidden
     states from stage to stage over Gloo and the last stage's output reaches
     every rank. Each layer sees the unsplit forward's inputs, so the output is
-    unchanged. None on one rank, or when the encoder is streamed or offloaded."""
+    unchanged. None on one rank, with tensor parallelism, or when the encoder is
+    streamed or offloaded; a pipelined encoder encodes grouped requests on every
+    rank (no encoder data parallelism)."""
     import os
 
     if os.environ.get("SGLANG_H3_GB10_DELIVERY") != "1":
@@ -102,7 +104,9 @@ def _pipeline_stage(num_layers: int) -> "_PipelineStage | None":
     )
     from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
-    if get_global_server_args().residency_mode("text_encoder") != RESIDENT:
+    server_args = get_global_server_args()
+    if server_args.residency_mode("text_encoder") != RESIDENT or (server_args.tp_size or 1) > 1:
+        # streamed/offloaded, or tensor-parallel (its ranks share every layer)
         return None
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_replica_group,
