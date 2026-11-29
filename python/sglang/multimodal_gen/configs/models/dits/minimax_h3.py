@@ -34,7 +34,16 @@ def minimax_h3_packed_sequence_alignment(ulysses_size: int | None = None) -> int
 
 
 class MiniMaxH3AdalnOnline(str, Enum):
-    """SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE: how the online AdaLN table is built."""
+    """How the online AdaLN table is built.
+
+    checkpoint: the original build, adaln_proj read through the page cache, one GEMM per plan, the table per plan.
+    direct: adaln_proj read with O_DIRECT into two pinned staging buffers and copied H2D on a copy stream, layers
+      double-buffered so the next read overlaps the current projections; same-width plans projected in one GEMM where
+      cuBLAS gives the per-plan bits (checked on every build); plain text-to-video-audio requests start the build when
+      they arrive. No page cache is left behind. The table per plan.
+    direct-entry: direct, with the table per (plan, timestep, token type) entry: only the pairs a request's tokens use
+      stay on the device (t2va: 3 of 6 per plan). An export run writes a format-3 sidecar.
+    """
 
     CHECKPOINT = "checkpoint"
     DIRECT = "direct"
@@ -42,7 +51,14 @@ class MiniMaxH3AdalnOnline(str, Enum):
 
 
 class MiniMaxH3AdalnShare(str, Enum):
-    """SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: whether and how ranks share the direct build."""
+    """Whether and how ranks share the direct build: ranks 1..N-1 read and project the layers round-robin, rank 0 reads
+    nothing (with single-copy text encoding it is the rank reading the text encoder from its drive), and every layer is
+    broadcast from the rank that built it.
+
+    off: every rank builds alone. rdma: ulysses_head_pipeline's spark_rdma SparkCommunicator (RoCE, binomial tree; 2, 4
+    or 8 ranks), connected at load and closed after each build's exchange. gloo: the build's own Gloo group. auto: rdma
+    when every rank can use it, else gloo; a build whose exchange is below the RDMA threshold goes over Gloo.
+    """
 
     OFF = "off"
     AUTO = "auto"
@@ -65,52 +81,26 @@ class MiniMaxH3AdalnOptions:
         return self.online is MiniMaxH3AdalnOnline.DIRECT_ENTRY
 
 
-def _adaln_choice(name: str, kind: type[Enum], default: Enum) -> Enum:
-    from sglang.multimodal_gen import envs
-
-    raw = getattr(envs, name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return kind(raw.strip().lower())
-    except ValueError:
-        choices = ", ".join(member.value for member in kind)
-        raise ValueError(f"{name}={raw!r}: expected one of {choices}") from None
+# Tests select another build here (the per-plan direct layout, a forced share transport); serving never sets them.
+_ADALN_ONLINE_FOR_TESTS: MiniMaxH3AdalnOnline | None = None
+_ADALN_SHARE_FOR_TESTS: MiniMaxH3AdalnShare | None = None
 
 
 def minimax_h3_adaln_options() -> MiniMaxH3AdalnOptions:
-    """The online AdaLN build options, from their two environment variables.
-
-    Unset, they are checkpoint / off, or direct-entry / auto under the GB10
-    delivery profile (SGLANG_H3_GB10_DELIVERY=1), where the online build is
-    the fallback behind a prebuilt sidecar. An explicit value always wins; a
-    pair that cannot work together is an error rather than one silently
-    overriding the other.
-    """
+    """The online AdaLN build: direct-entry with the automatic shared build under the GB10 delivery
+    (SGLANG_H3_GB10_DELIVERY=1), where the online build is the fallback behind a prebuilt sidecar; the original
+    checkpoint build, every rank alone, otherwise."""
     delivery = os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
-    online = _adaln_choice(
-        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
-        MiniMaxH3AdalnOnline,
-        MiniMaxH3AdalnOnline.DIRECT_ENTRY
-        if delivery
-        else MiniMaxH3AdalnOnline.CHECKPOINT,
+    online = _ADALN_ONLINE_FOR_TESTS or (
+        MiniMaxH3AdalnOnline.DIRECT_ENTRY if delivery else MiniMaxH3AdalnOnline.CHECKPOINT
     )
-    share = _adaln_choice(
-        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
-        MiniMaxH3AdalnShare,
+    share = _ADALN_SHARE_FOR_TESTS or (
         MiniMaxH3AdalnShare.AUTO
         if delivery and online is not MiniMaxH3AdalnOnline.CHECKPOINT
-        else MiniMaxH3AdalnShare.OFF,
+        else MiniMaxH3AdalnShare.OFF
     )
-    if (
-        online is MiniMaxH3AdalnOnline.CHECKPOINT
-        and share is not MiniMaxH3AdalnShare.OFF
-    ):
-        raise ValueError(
-            f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE={share.value} shares the direct "
-            "online AdaLN build, but SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=checkpoint "
-            "selects the original one; set ONLINE=direct or direct-entry, or SHARE=off"
-        )
+    if online is MiniMaxH3AdalnOnline.CHECKPOINT and share is not MiniMaxH3AdalnShare.OFF:
+        raise ValueError(f"the checkpoint AdaLN build cannot be shared (share={share.value})")
     return MiniMaxH3AdalnOptions(online, share)
 
 

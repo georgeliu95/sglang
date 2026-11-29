@@ -3097,8 +3097,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         pdd_heads = envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS
         if pdd_heads:
             self.final_layer.load_pdd_fused_heads(pdd_heads)
-        # Entry layout: a format-3 sidecar, or SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct-entry
-        # for the online build. Either keeps only the (timestep, token type)
+        # Entry layout: a format-3 sidecar, or the GB10 delivery's direct-entry online
+        # build. Either keeps only the (timestep, token type)
         # pairs requests use; the plan slab keeps all of them. A readable
         # sidecar decides; an unreadable one is left to load(), which falls
         # back to the online build (or explains how to export one).

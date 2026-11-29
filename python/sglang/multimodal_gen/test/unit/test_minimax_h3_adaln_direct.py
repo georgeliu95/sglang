@@ -43,6 +43,16 @@ _FINAL_WIDTH = 2 * _ARCH.hidden_size
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
+def _adaln_build(monkeypatch, online: str | None = None, share: str | None = None) -> None:
+    """Select the online AdaLN build for this test; serving derives it from SGLANG_H3_GB10_DELIVERY."""
+    from sglang.multimodal_gen.configs.models.dits import minimax_h3 as config
+
+    if online is not None:
+        monkeypatch.setattr(config, "_ADALN_ONLINE_FOR_TESTS", config.MiniMaxH3AdalnOnline(online))
+    if share is not None:
+        monkeypatch.setattr(config, "_ADALN_SHARE_FOR_TESTS", config.MiniMaxH3AdalnShare(share))
+
+
 def _runtime() -> None:
     if not model_parallel_is_initialized():
         ensure_distributed_env_defaults()
@@ -192,8 +202,8 @@ def test_direct_batched_build_matches_reference(tmp_path, monkeypatch):
     plans = _schedule()
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB", "1")
+    _adaln_build(monkeypatch, online="direct")
+    monkeypatch.setattr(adaln_cache, "_STAGING_BYTES", 1 << 20)
     direct = _online(tmp_path)
     assert direct._reader is not None
     direct.build(plans, embed=_embed)
@@ -206,7 +216,7 @@ def test_prefetch_matches_serial_build(tmp_path, monkeypatch):
     plans = _schedule()
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     cache = _online(tmp_path)
     assert cache.start_build(plans, embed=_embed)
     assert not cache.start_build(plans, embed=_embed)  # one at a time
@@ -220,7 +230,7 @@ def test_prefetch_matches_serial_build(tmp_path, monkeypatch):
 def test_export_then_direct_sidecar_load(tmp_path, monkeypatch):
     plans = _schedule()
     sidecar = tmp_path / "adaln-sidecar.safetensors"
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
     online = _online(tmp_path, variant="fl2va")
     # An export run's request ends right after writing, through the request's error path.
@@ -262,7 +272,7 @@ def test_export_then_direct_sidecar_load(tmp_path, monkeypatch):
 @cuda
 def test_weight_swap_rebuilds_from_the_new_checkpoint(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     cache = _online(tmp_path)
     cache.build(plans, embed=_embed)
     swapped = tmp_path / "swapped"
@@ -350,7 +360,7 @@ def _same_on(entry_blocks, reference_blocks, combos) -> bool:
 def test_entry_build_keeps_only_used_pairs(tmp_path, monkeypatch):
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     entry = _entry_online(tmp_path)
@@ -368,7 +378,7 @@ def test_entry_build_keeps_only_used_pairs(tmp_path, monkeypatch):
 def test_entry_prefetch_then_extra_pair(tmp_path, monkeypatch):
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     entry = _entry_online(tmp_path)
@@ -387,7 +397,7 @@ def test_entry_export_and_selective_sidecar_load(tmp_path, monkeypatch):
     plans = _schedule()
     combos = _t2va_combos(plans)
     sidecar = tmp_path / "adaln-entries.safetensors"
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
@@ -565,7 +575,7 @@ def _shared_pair(monkeypatch, wire: _Wire, make, transport: str, chunk: int):
 @pytest.mark.parametrize("transport", ["rdma", "gloo"])
 def test_shared_build_receiver_matches_local_build(tmp_path, monkeypatch, transport):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     wire = _Wire()
@@ -617,7 +627,7 @@ def test_shared_entry_build_receiver_matches_local_build(
 ):
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     wire = _Wire()
@@ -704,7 +714,7 @@ def test_preflight_takes_the_same_decisions_from_every_rank_s_facts():
     assert decide([ok] * 4).transport == "rdma"
     plan = decide([ok, ok, lacking, ok])
     assert plan.transport == "gloo" and "rank 2: ulysses_head_pipeline" in plan.notes[0]
-    with pytest.raises(ValueError, match="SHARE=rdma, but spark_rdma is not available"):
+    with pytest.raises(ValueError, match="asked for spark_rdma, but it is not available"):
         decide([ok, lacking], share=Share.RDMA)
     assert decide([ok] * 2, share=Share.GLOO).transport == "gloo"
     assert decide([ok] * 2, share=Share.OFF).transport is None
@@ -766,7 +776,7 @@ def _corrupt(sidecar: Path, tensor: str, at: int = 10) -> Path:
 @cuda
 def test_usable_sidecar_drops_its_online_fallback(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
@@ -788,7 +798,7 @@ def test_unusable_sidecar_falls_back_to_the_online_build(
     tmp_path, monkeypatch, problem
 ):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
@@ -822,7 +832,7 @@ def test_corrupt_entry_sidecar_falls_back_to_the_online_entry_build(
     plans = _schedule()
     combos = _t2va_combos(plans)
     # The rejected format-3 sidecar falls back to the entry layout only where ONLINE selects it.
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    _adaln_build(monkeypatch, online="direct-entry")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
@@ -838,19 +848,14 @@ def test_corrupt_entry_sidecar_falls_back_to_the_online_entry_build(
     assert _same_on(_blocks(cache, plans), _blocks(reference, plans), combos)
 
 
-def test_online_options_resolve_as_a_pair(monkeypatch):
+def test_online_options_follow_the_gb10_delivery(monkeypatch):
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         MiniMaxH3AdalnOnline as Online,
         MiniMaxH3AdalnShare as Share,
         minimax_h3_adaln_options,
     )
 
-    for key in (
-        "SGLANG_H3_GB10_DELIVERY",
-        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
-        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
-    ):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("SGLANG_H3_GB10_DELIVERY", raising=False)
     assert minimax_h3_adaln_options() == (o := minimax_h3_adaln_options())
     assert (o.online, o.share, o.direct, o.entry) == (
         Online.CHECKPOINT,
@@ -866,21 +871,14 @@ def test_online_options_resolve_as_a_pair(monkeypatch):
         True,
         True,
     )
-    # An explicit value wins; checkpoint keeps the share off by default.
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "checkpoint")
+    # A test's build: the share follows the build unless chosen too; checkpoint is never shared.
+    _adaln_build(monkeypatch, online="checkpoint")
     assert minimax_h3_adaln_options().share is Share.OFF
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE", "gloo")
-    with pytest.raises(
-        ValueError, match="SHARE=gloo shares the direct online AdaLN build"
-    ):
+    _adaln_build(monkeypatch, share="gloo")
+    with pytest.raises(ValueError, match="checkpoint AdaLN build cannot be shared"):
         minimax_h3_adaln_options()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "Direct")
+    _adaln_build(monkeypatch, online="direct")
     assert minimax_h3_adaln_options() == type(o)(Online.DIRECT, Share.GLOO)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "o_direct")
-    with pytest.raises(
-        ValueError, match="expected one of checkpoint, direct, direct-entry"
-    ):
-        minimax_h3_adaln_options()
     from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
         minimax_h3_adaln_gpu_plans,
         minimax_h3_adaln_schedule_steps,
@@ -900,7 +898,7 @@ def test_online_options_resolve_as_a_pair(monkeypatch):
 def test_uncovered_request_reserves_no_sidecar_entries(tmp_path, monkeypatch):
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     # The exporting request had no audio rows on plan 1: a later request reads that entry on demand.
     export_combos = list(combos)
     export_combos[1] = frozenset({0, 1})
@@ -961,7 +959,7 @@ def test_malformed_entry_metadata_falls_back(
     plans = _schedule()
     combos = _t2va_combos(plans)
     # The rejected format-3 sidecar falls back to the entry layout only where ONLINE selects it.
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    _adaln_build(monkeypatch, online="direct-entry")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
     warned = _warnings(monkeypatch)
     cache = _sidecar_first(tmp_path, _with_metadata(sidecar, name, value), entries=True)
@@ -977,7 +975,7 @@ def test_malformed_entry_metadata_falls_back(
 @pytest.mark.parametrize("transport", ["rdma", "gloo"])
 def test_failed_exchange_drains_queued_copies(tmp_path, monkeypatch, transport):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     wire = _Wire()
     builder, receiver = _shared_pair(
         monkeypatch, wire, lambda: _online(tmp_path), transport, 1000
@@ -997,7 +995,7 @@ def test_failed_exchange_drains_queued_copies(tmp_path, monkeypatch, transport):
 @cuda
 def test_gloo_exchange_sends_layers_larger_than_the_staging(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     wire = _Wire()
@@ -1019,7 +1017,7 @@ def test_gloo_exchange_sends_layers_larger_than_the_staging(tmp_path, monkeypatc
 @cuda
 def test_shared_build_stops_on_every_rank_when_one_rank_fails(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     cache = _online(tmp_path)
     group = object()
     cache._share_group = group
@@ -1056,7 +1054,7 @@ def test_shared_build_stops_on_every_rank_when_one_rank_fails(tmp_path, monkeypa
 def test_shared_build_stops_sharing_when_the_ranks_disagree(tmp_path, monkeypatch):
     """Ranks about to exchange different rows fail the build and build alone afterwards."""
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     cache = _online(tmp_path)
@@ -1089,7 +1087,7 @@ def test_shared_build_stops_sharing_when_the_ranks_disagree(tmp_path, monkeypatc
 def test_ranks_taking_different_branches_build_alone(tmp_path, monkeypatch, peer):
     """A rank that finds its plans while a peer builds must not leave the peer in the exchange."""
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     cache = _online(tmp_path)
@@ -1134,7 +1132,7 @@ def test_failed_agreement_drains_the_build_stream(tmp_path, monkeypatch):
 
 
 def test_direct_build_tp_limit_applies_only_to_the_online_build(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     monkeypatch.setattr(adaln_cache, "_parallel_sizes", lambda: (2, 1, 2))
     weights = [str(tmp_path / "w.safetensors")]
     online = MiniMaxH3AdalnCache(_ARCH, weight_files=weights, max_plans=4)
@@ -1171,7 +1169,7 @@ def test_malformed_sidecar_header_is_a_value_error(tmp_path):
 def test_exchange_buffers_are_agreed_before_the_exchange(tmp_path, monkeypatch):
     """A rank that cannot allocate the exchange's buffers says so in the agreement, not inside the exchange."""
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     wire = _Wire()
     builder, _ = _shared_pair(
         monkeypatch, wire, lambda: _online(tmp_path), "rdma", 1000
@@ -1221,17 +1219,17 @@ def test_export_run_ranks_agree_on_the_build(tmp_path, monkeypatch):
 
 
 def test_entry_table_needs_cuda(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    _adaln_build(monkeypatch, online="direct-entry")
     weights = tmp_path / "model.safetensors"
     _write_weights(weights)
     online = adaln_cache.MiniMaxH3AdalnEntryCache(
         _ARCH, weight_files=[str(weights)], max_plans=4, max_plan_width=2
     )
-    with pytest.raises(ValueError, match="direct-entry builds its table on a CUDA"):
+    with pytest.raises(ValueError, match="direct-entry AdaLN build makes its table on a CUDA"):
         online.load(torch.device("cpu"))
-    # A format-3 sidecar cannot load there either; ONLINE=checkpoint falls back to
+    # A format-3 sidecar cannot load there either; the checkpoint build falls back to
     # the plan table on that device.
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "checkpoint")
+    _adaln_build(monkeypatch, online="checkpoint")
     warned = _warnings(monkeypatch)
     cache = adaln_cache.MiniMaxH3AdalnEntryCache(
         _ARCH,
@@ -1247,7 +1245,7 @@ def test_entry_table_needs_cuda(tmp_path, monkeypatch):
 @cuda
 def test_prefetch_thread_that_cannot_start_returns_its_slots(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     cache = _online(tmp_path)
 
     def refuse(self):
@@ -1263,7 +1261,7 @@ def test_prefetch_thread_that_cannot_start_returns_its_slots(tmp_path, monkeypat
 def test_failed_entry_publication_returns_slots_and_entries(tmp_path, monkeypatch):
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     cache = _entry_online(tmp_path)
@@ -1291,12 +1289,12 @@ def test_preflight_requires_the_same_settings_on_every_rank():
         return {
             "sidecar": None,
             "rdma": None,
-            "settings": {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": share},
+            "settings": {"AdaLN shared build": share},
         }
 
     with pytest.raises(
         ValueError,
-        match="different settings \\(SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: "
+        match="different settings \\(AdaLN shared build: "
         "rank 0 'gloo', rank 1 'off'\\)",
     ):
         adaln_cache._adaln_preflight(
@@ -1312,7 +1310,7 @@ def test_preflight_requires_the_same_settings_on_every_rank():
 
 @cuda
 def test_rdma_that_cannot_connect_falls_back_to_gloo_under_auto(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     _runtime()
     weights = tmp_path / "model.safetensors"
     _write_weights(weights)
@@ -1354,7 +1352,7 @@ def test_sidecar_without_a_checkpoint_to_check_against_warns():
 @cuda
 def test_sidecar_replaced_while_loading_is_not_used(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
     digests = iter(["before", "after"])
     monkeypatch.setattr(adaln_cache, "_sidecar_digest", lambda path: next(digests))
@@ -1366,7 +1364,7 @@ def test_sidecar_replaced_while_loading_is_not_used(tmp_path, monkeypatch):
 @cuda
 def test_prefetch_that_fails_after_reserving_returns_its_slots(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     cache = _online(tmp_path)
 
     def no_event(*args, **kwargs):
@@ -1400,7 +1398,7 @@ def test_shared_entry_build_agrees_on_its_publication(tmp_path, monkeypatch):
     """A rank that cannot allocate its entry publication says so before any rank exchanges."""
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     wire = _Wire()
     builder, _ = _shared_pair(
         monkeypatch, wire, lambda: _entry_online(tmp_path), "gloo", 1000
@@ -1423,7 +1421,7 @@ def test_small_exchange_goes_over_gloo_and_closes_the_communicator(
     tmp_path, monkeypatch
 ):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     wire = _Wire()
@@ -1462,23 +1460,22 @@ def test_startup_refuses_ranks_configured_differently(monkeypatch):
     monkeypatch.setattr(adaln_cache, "_gather_world", lambda facts: [facts, facts])
     adaln_cache.agree_adaln_configuration(config)  # the same everywhere: fine
     # A variable set on one node only is a difference for every rank alike.
-    extra = dict(config, SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE="auto")
+    extra = dict(config, SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS="50")
     monkeypatch.setattr(
         adaln_cache, "_gather_world", lambda facts: [facts, {"config": extra}]
     )
-    with pytest.raises(ValueError, match="ADALN_SHARE: rank 0 None, rank 1 'auto'"):
+    with pytest.raises(ValueError, match="ADALN_SCHEDULE_STEPS: rank 0 None, rank 1 '50'"):
         adaln_cache.agree_adaln_configuration(config)
     with pytest.raises(ValueError, match="rank 1: SGLANG_DIFFUSION_MINIMAX_H3_ADALN"):
         adaln_cache._check_startup_agreement(
             [
                 {"errors": []},
-                {"errors": ["SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE='x'"]},
+                {"errors": ["SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT: 'x'"]},
             ]
         )
 
 
 def test_unreadable_setting_is_refused_after_the_gather(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "o_direct")
     gathered = []
     real = adaln_cache._gather_world
     monkeypatch.setattr(
@@ -1486,22 +1483,16 @@ def test_unreadable_setting_is_refused_after_the_gather(tmp_path, monkeypatch):
         "_gather_world",
         lambda facts: gathered.append(facts) or real(facts),
     )
-    cache = MiniMaxH3AdalnCache(
-        _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
-    )
-    with pytest.raises(ValueError, match="could not be read .*expected one of"):
-        cache.load(torch.device("cpu"))
-    assert len(gathered) == 1  # the other ranks were told, not left waiting
-    # A number that does not parse names its variable.
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB", "128MiB")
+    # A number that does not parse names its variable, after every rank was told.
+    _adaln_build(monkeypatch, online="direct")
+    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT", "20461x")
     with pytest.raises(
-        ValueError, match="rank 0: SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: "
+        ValueError, match="rank 0: SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT: "
     ):
         MiniMaxH3AdalnCache(
             _ARCH, weight_files=[str(tmp_path / "w.safetensors")], max_plans=4
         ).load(torch.device("cpu"))
-    assert len(gathered) == 2
+    assert len(gathered) == 1
 
 
 def test_export_with_data_parallelism_is_refused(tmp_path, monkeypatch):
@@ -1523,12 +1514,12 @@ def test_rejected_sidecar_falls_back_to_the_layout_online_selects(
 ):
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
     reference = _online(tmp_path)
     reference.build(plans, embed=_embed)
     # A format-3 file makes this rank start as an entry cache; rejected, every rank
-    # builds the layout ONLINE=direct selects (per plan), so this one switches class.
+    # builds the layout the direct build selects (per plan), so this one switches class.
     _warnings(monkeypatch)
     cache = _sidecar_first(
         tmp_path, _corrupt(sidecar, "entry_params", at=100), entries=True
@@ -1561,7 +1552,7 @@ def test_preflight_rejects_different_sidecars_on_different_ranks():
 @cuda
 def test_sidecar_from_other_weights_falls_back(tmp_path, monkeypatch):
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
     assert read_safetensors_header(str(sidecar))[1]["source_sha256"]
     # The same variant and shapes, other weights: the sidecar's own checksums pass.
@@ -1580,7 +1571,7 @@ def test_sidecar_from_changed_projection_weights_falls_back(tmp_path, monkeypatc
     from safetensors.torch import load_file
 
     plans = _schedule()
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans)
     tensors = load_file(str(tmp_path / "model.safetensors"))
     name = "blocks.1.adaln_proj.linear.weight"
@@ -1607,7 +1598,7 @@ def test_corrupt_unread_entry_rejects_the_sidecar_at_startup(tmp_path, monkeypat
     """An entry the load leaves out is still checked then, not on one rank mid-request."""
     plans = _schedule()
     combos = _t2va_combos(plans)
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct-entry")
+    _adaln_build(monkeypatch, online="direct-entry")
     sidecar = _export_sidecar(tmp_path, monkeypatch, plans, entries=True, combos=combos)
     extents, metadata = read_safetensors_header(str(sidecar))
     used = json.loads(metadata["used_combos"])
@@ -1634,7 +1625,7 @@ def test_corrupt_unread_entry_rejects_the_sidecar_at_startup(tmp_path, monkeypat
 def test_warmup_does_not_take_the_export(tmp_path, monkeypatch):
     plans = _schedule()
     sidecar = tmp_path / "adaln-sidecar.safetensors"
-    monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE", "direct")
+    _adaln_build(monkeypatch, online="direct")
     monkeypatch.setenv("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT", str(sidecar))
     cache = _online(tmp_path, variant="fl2va")
     cache.build(plans[:4], embed=_embed, exportable=False)  # a shorter warmup request

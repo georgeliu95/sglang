@@ -653,9 +653,8 @@ def _adaln_preflight(
                 )
             else:
                 raise ValueError(
-                    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE=rdma, but spark_rdma is not "
-                    f"available ({'; '.join(missing)}); set SHARE=auto (rdma where every "
-                    "rank has it, else Gloo), gloo or off"
+                    "the AdaLN shared build was asked for spark_rdma, but it is not "
+                    f"available ({'; '.join(missing)})"
                 )
     return _AdalnStartup(
         use_sidecar, problems if sidecar_configured else [], transport, notes
@@ -696,6 +695,13 @@ def _numerics_state() -> tuple:
 # kernels by M; against the runtime's M == 2, M == 4/8/16/64/96 were found
 # bit-identical and M == 32 not (see build()), so 16-plan batches are skipped.
 _BATCHED_PLAN_COUNTS = (48, 32, 8, 4, 2, 1)
+# Direct build: each of the two pinned staging buffers of the O_DIRECT reader.
+_STAGING_BYTES = 64 << 20
+# Shared build over spark_rdma: bytes per broadcast (while connected each rank pins 2 x (N - 1) x this of registered
+# host staging: 112 MiB on 8 ranks), and the exchange below which Gloo goes instead (connecting the communicator costs
+# more than Gloo's slower copy there).
+_RDMA_CHUNK_BYTES = 8 << 20
+_RDMA_MIN_BYTES = 128 << 20
 
 # The shared build's spark_rdma exchange needs ulysses_head_pipeline's collectives
 # at this COLLECTIVES_VERSION or later (earlier builds hang in multi-peer
@@ -845,7 +851,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self.stats = MiniMaxH3AdalnCacheStats()
         self.rebuilds = 0
         self._step_block_params: tuple[tuple[torch.Tensor, ...], ...] | None = None
-        # Direct online build (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct*):
+        # Direct online build (MiniMaxH3AdalnOnline.DIRECT / DIRECT_ENTRY):
         # a staging reader kept from load() so no pinned memory is allocated
         # while serving, and the checkpoint's tensor index.
         self._reader: StagedDirectReader | None = None
@@ -855,7 +861,7 @@ class MiniMaxH3AdalnCache(nn.Module):
         self._pending: _PendingBuild | None = None
         self._exported = False
         self._source_digest: str | None = None
-        # Shared build (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE, decided at load
+        # Shared build (MiniMaxH3AdalnShare, decided at load
         # for every rank alike): a Gloo group used only by the build, so its
         # broadcasts never interleave with another thread's collectives.
         self._share_group = None
@@ -899,7 +905,7 @@ class MiniMaxH3AdalnCache(nn.Module):
             return
         from ulysses_head_pipeline.spark_rdma import SparkCommunicator
 
-        chunk = max(1, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB) << 20
+        chunk = _RDMA_CHUNK_BYTES
         index = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -917,9 +923,7 @@ class MiniMaxH3AdalnCache(nn.Module):
 
         self._share_connect = connect
         self._share_chunk = chunk
-        self._share_rdma_min = (
-            max(0, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB) << 20
-        )
+        self._share_rdma_min = _RDMA_MIN_BYTES
         began = time.perf_counter()
         self._share_comm = connect()
         logger.info(
@@ -1078,9 +1082,7 @@ class MiniMaxH3AdalnCache(nn.Module):
 
     @staticmethod
     def _staging_bytes() -> int:
-        from sglang.multimodal_gen import envs
-
-        return max(1, envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB) << 20
+        return _STAGING_BYTES
 
     def load(self, device: torch.device) -> MiniMaxH3AdalnCache:
         """Load the sidecar or set up the online build, decided alike on every rank; returns the cache to use.
@@ -1098,8 +1100,8 @@ class MiniMaxH3AdalnCache(nn.Module):
         that loads drops the fallback: a plan it does not hold is an error.
 
         Every rank must load the same sidecar (compared by its header digest).
-        The online fallback uses the layout SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE
-        selects on every rank; a rank whose cache class was chosen from its own
+        The online fallback uses the layout minimax_h3_adaln_options() selects on
+        every rank; a rank whose cache class was chosen from its own
         sidecar's format returns a new cache of the agreed class instead.
         """
         from sglang.multimodal_gen import envs
@@ -1188,17 +1190,17 @@ class MiniMaxH3AdalnCache(nn.Module):
             return self
         if options.entry and device.type != "cuda" and self.weight_files is not None:
             raise ValueError(
-                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct-entry builds its table "
-                f"on a CUDA device, and the AdaLN table's device is {device} (no CUDA "
-                "device is visible); use ONLINE=checkpoint"
+                "the GB10 delivery's direct-entry AdaLN build makes its table on a CUDA "
+                f"device, and the AdaLN table's device is {device} (no CUDA device is "
+                "visible)"
             )
         if options.direct and tp > 1 and self.weight_files is not None:
-            # Agreed alike: tp and ONLINE are the same on every rank.
+            # Agreed alike: tp and the build options are the same on every rank.
             raise ValueError(
-                f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE={options.online.value} builds "
+                f"the {options.online.value} AdaLN build (GB10 delivery) runs "
                 f"with tensor parallelism 1 only (tp is {tp}): its ranks would need to "
-                "agree on every local read before their gathers. Use ONLINE=checkpoint "
-                "with tensor parallelism, or serve a sidecar"
+                "agree on every local read before their gathers. Serve a sidecar, or "
+                "run tensor parallelism outside the GB10 delivery"
                 + (f" ({'; '.join(plan.sidecar_problems)})" if self.path else "")
             )
         if self.path is not None:
@@ -1251,19 +1253,10 @@ class MiniMaxH3AdalnCache(nn.Module):
             "AdaLN precision (SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32)": self.precision,
             "AdaLN GPU plans x plan width": limits,
             "AdaLN host tier bytes": self._arguments[1]["host_cache_bytes"],
-            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": options.online.value,
-            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": options.share.value,
-            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB": max(
-                1, number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB")
-            ),
-            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB": max(
-                1, number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB")
-            ),
+            "AdaLN online build (SGLANG_H3_GB10_DELIVERY)": options.online.value,
+            "AdaLN shared build (SGLANG_H3_GB10_DELIVERY)": options.share.value,
             "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT": number(
                 "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT"
-            ),
-            "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB": max(
-                0, number("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB")
             ),
         }
 
@@ -1493,11 +1486,9 @@ class MiniMaxH3AdalnCache(nn.Module):
         staging and are checked against the sidecar's sha256 metadata on the
         way; otherwise they come through safetensors on the CPU.
         """
-        from sglang.multimodal_gen import envs
-
         _, metadata = read_safetensors_header(self.path)
         self._check_sidecar_metadata(metadata)
-        verify = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY
+        verify = True
         if device.type == "cuda":
             try:
                 return self._read_sidecar_direct(device, metadata, verify=verify)
@@ -3082,11 +3073,10 @@ class MiniMaxH3AdalnEntryCache(MiniMaxH3AdalnCache):
                     f"{self.entry_params.shape[0] - 1} (timestep, token type) entries "
                     "(plans x (plan width + 1)), and this request needs pairs it has no "
                     "room for next to those earlier requests left. The entry layout "
-                    "(SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct-entry) serves a "
-                    "fixed recipe: every plan keeps which timestep goes to video and "
-                    "which to audio. A request that changes flow_shift or "
-                    "audio_flow_shift so that the same timesteps swap modalities needs "
-                    "the plan layout (ONLINE=direct), or a sidecar exported with its "
+                    "(the GB10 delivery's direct-entry build) serves a fixed recipe: "
+                    "every plan keeps which timestep goes to video and which to audio. "
+                    "A request that changes flow_shift or audio_flow_shift so that the "
+                    "same timesteps swap modalities needs a sidecar exported with its "
                     "schedule"
                 )
             writes.setdefault(slot, []).append(
@@ -3317,8 +3307,7 @@ class MiniMaxH3AdalnEntryCache(MiniMaxH3AdalnCache):
         if verify and "entry_sha256" not in metadata:
             raise ValueError(
                 "metadata entry_sha256 is missing: format-3 sidecars record a sha256 "
-                "per entry, so this one cannot be verified (re-export it, or set "
-                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY=0 to serve it unchecked)"
+                "per entry, so this one cannot be verified; re-export it"
             )
         if verify:
             digests = parse("entry_sha256")
@@ -3340,8 +3329,6 @@ class MiniMaxH3AdalnEntryCache(MiniMaxH3AdalnCache):
         return used, digests
 
     def _load_entry_sidecar(self, device: torch.device) -> None:
-        from sglang.multimodal_gen import envs
-
         if not os.path.isfile(self.path):
             raise ValueError(f"MiniMax H3 AdaLN cache does not exist: {self.path}")
         extents, metadata = read_safetensors_header(self.path)
@@ -3376,7 +3363,7 @@ class MiniMaxH3AdalnEntryCache(MiniMaxH3AdalnCache):
             self.final_width,
         ):
             raise ValueError("MiniMax H3 AdaLN cache has invalid final_params")
-        verify = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY
+        verify = True
         if verify:
             self._verify_sidecar_tensor(metadata, "plan_timesteps", plan_timesteps)
             self._verify_sidecar_tensor(metadata, "plan_lengths", plan_lengths)
