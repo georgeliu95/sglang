@@ -525,6 +525,9 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
             server_args,
             component_name,
         )
+        # As the transformer and VAE loaders do: the checkpoint-cache drop of a shared host/device pool
+        # (ComponentManager._drop_resident_checkpoint_cache) finds a component's files through this path.
+        server_args.model_paths[component_name] = component_model_path
         model_config = get_diffusers_component_config(
             component_path=component_model_path
         )

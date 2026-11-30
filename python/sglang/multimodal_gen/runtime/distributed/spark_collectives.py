@@ -44,13 +44,16 @@ import torch
 from sglang.multimodal_gen import envs
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
         GroupCoordinator,
     )
 
 _MIB = 1 << 20
 _SUPPORTED_WORLDS = (2, 4, 8)
-_MIN_COLLECTIVES_VERSION = 3  # signal-word arrivals and SparkCommunicator(idle_backoff_us=)
+# 3: signal-word arrivals and SparkCommunicator(idle_backoff_us=); 4: host buffers from the host pool, host_bytes()
+_MIN_COLLECTIVES_VERSION = 4
 # Bytes per rank of one slice of the slice communicator.
 _SLICE_BYTES = 8 * _MIB
 # Gathers of at most this many bytes per rank get a communicator of their exact size
@@ -222,6 +225,44 @@ def spark_all_gather(
     return _gatherer(coordinator).all_gather(tensor, host_gate=host_gate)
 
 
+def pinned_need(
+    gathers: "Sequence[tuple[GroupCoordinator, Sequence[int | None]]]",
+) -> int:
+    """Host-pool bytes the given gathers will newly take on this rank, in call order: per
+    rank set, its slice communicator if it is not open yet, then a communicator of the
+    exact size for each per-rank byte size that gets one (_RankSetGather._exact_comm).
+    None is a size not known yet, counted at the largest exact communicator
+    (_EXACT_MAX_BYTES per rank); a known size that will not get one adds nothing.
+    spark_rdma.host_pool.ensure(pinned_need(...)) before the work then places that memory
+    ahead of it, instead of in the middle of it."""
+    from ulysses_head_pipeline.spark_rdma import host_bytes
+
+    need = 0
+    planned: dict[tuple[int, ...], list] = {}
+    with _lock:
+        for coordinator, sizes in gathers:
+            if coordinator.world_size == 1:
+                continue
+            key = tuple(coordinator.ranks)
+            world = coordinator.world_size
+            if key not in planned:
+                gather = _gatherers.get(key)
+                planned[key] = list(gather.exact) if gather is not None else []
+                if gather is None:
+                    need += host_bytes(world, world * _SLICE_BYTES, torch.uint8)
+            exact = planned[key]
+            for size in sizes:
+                if len(exact) >= _MAX_EXACT_SIZES:
+                    break
+                if size is None:
+                    exact.append(None)
+                    need += host_bytes(world, world * _EXACT_MAX_BYTES, torch.uint8)
+                elif 0 < size <= _EXACT_MAX_BYTES and size % _SLICE_BYTES and size not in exact:
+                    exact.append(size)
+                    need += host_bytes(world, world * size, torch.uint8)
+    return need
+
+
 def check_transport() -> None:
     """Raise any spark_rdma transport error of the gathers so far (synchronizes)."""
     with _lock:
@@ -251,6 +292,13 @@ def preflight(coordinator: "GroupCoordinator") -> None:
         return
     probe = torch.full(
         (64,), float(coordinator.rank_in_group), device=coordinator.device
+    )
+    from ulysses_head_pipeline.spark_rdma import host_pool
+
+    # Place the group's communicator memory now, at startup, before the models load.
+    host_pool.ensure(
+        pinned_need([(coordinator, ())]),
+        f"spark_rdma gathers of {coordinator.unique_name}",
     )
     gather = _gatherer(coordinator)
     gathered = gather.all_gather(probe, exact=False)

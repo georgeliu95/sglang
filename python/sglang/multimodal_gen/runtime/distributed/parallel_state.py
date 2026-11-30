@@ -714,6 +714,23 @@ def maybe_init_distributed_environment_and_model_parallel(
 
     if nccl_free():
         check_environment()
+        from ulysses_head_pipeline.spark_rdma import host_pool
+
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
+            spark_host_pool_reservation,
+        )
+        from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+        # The Spark RDMA host memory of a request at the declared maximum
+        # sequence, placed now, before any model is read.
+        host_pool.ensure(
+            spark_host_pool_reservation(
+                get_global_server_args(),
+                get_sp_group(),
+                get_decode_parallel_group_coordinator(),
+            ),
+            "MiniMax H3 start-up (declared maximum sequence)",
+        )
         # Fail at startup, on every rank, when spark_rdma cannot serve the
         # groups whose device collectives it carries (no fallback).
         preflight(get_sp_group())

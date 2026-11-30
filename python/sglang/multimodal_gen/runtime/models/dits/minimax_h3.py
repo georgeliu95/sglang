@@ -435,6 +435,40 @@ def _accepts_mxfp8_input(linear: nn.Module) -> bool:
 # head-group pipeline (ulysses_head_pipeline.hq_sage), which returns the out_proj operand (e4m3h) itself.
 _GB10_DELIVERY = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
 _SPARK_RDMA_ATTENTION = _GB10_DELIVERY
+# Spark RDMA host pool placed at start-up, over what one request at the declared maximum sequence takes: room for what
+# the exact sizes leave out (a gather of another per-rank size, a transport rebuilt in place) without a second placement.
+_SPARK_HOST_POOL_MARGIN = 0.10
+
+
+def spark_host_pool_reservation(server_args, sp_group, decode_group) -> int:
+    """Host-pool bytes (ulysses_head_pipeline.spark_rdma.host_pool) to place at start-up, before any weight is read:
+    what one request at the declared maximum sequence (minimax_h3_ulysses_max_seq_len, the declaration that also sizes
+    the flashinfer-pcie route) takes -- its Ulysses attention exchange, the per-forward SP logits gather, the VAE tile
+    gathers at their bound -- plus the gather groups' slice communicators, with _SPARK_HOST_POOL_MARGIN on top. The
+    denoising stage still checks each request before its inference and places the rest if one needs more."""
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+        pinned_need,
+    )
+
+    arch = server_args.pipeline_config.dit_config.arch_config
+    ulysses_world, _ = get_ulysses_ctx()
+    ring_world, _ = get_ring_ctx()
+    rows = -(-int(server_args.minimax_h3_ulysses_max_seq_len) // (ulysses_world * ring_world))
+    need = 0
+    if _SPARK_RDMA_ATTENTION and ulysses_world > 1 and ring_world == 1:
+        from ulysses_head_pipeline.hq_sage import runtime as rdma_runtime
+
+        heads = arch.num_attention_heads // get_tp_world_size()
+        # The delivery's out_proj takes the head-scaled E4M3 operand (MiniMaxH3Attention._out_proj_takes_head_scaled).
+        need += rdma_runtime.pinned_bytes(
+            ulysses_world, (rows, heads, arch.attention_head_dim), output="e4m3h"
+        )
+    columns = arch.latents_dim * math.prod(arch.patch_size) + arch.audio_latents_dim
+    logits = rows * columns * torch.finfo(torch.float32).bits // 8
+    need += pinned_need([(sp_group, [logits]), (decode_group, [None])])
+    return int(need * (1 + _SPARK_HOST_POOL_MARGIN))
+
+
 # (cos_sin_cache, positions, cos [rows, 48], sin [rows, 48]) of the last request: one H3 request shares one rope cache
 # across layers and steps. Held by identity, not address: a later request's cache can reuse the freed memory.
 _NORM_ROPE_TABLES: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -2632,6 +2666,13 @@ class MiniMaxH3FinalLayer(nn.Module):
         bias = heads[f"{name}.bias"][step].to(device=h.device, dtype=h.dtype)
         return torch.nn.functional.linear(h, weight, bias)
 
+    def logits_columns(self) -> int:
+        """Columns of one row of the video and audio logits together (what the SP logits gather moves per row; fp32)."""
+        if self._pdd_heads is not None:
+            heads = self._pdd_heads
+            return int(heads["video_out.weight"].shape[1]) + int(heads["audio_out.weight"].shape[1])
+        return self.video_out.output_size_per_partition + self.audio_out.output_size_per_partition
+
     def _project(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self._pdd_heads is not None:
             return self._pdd_project(h, "video_out"), self._pdd_project(h, "audio_out")
@@ -2899,6 +2940,42 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
         return cache.start_build(
             step_timesteps, embed=self._adaln_embed, keys=keys, step_combos=step_combos
+        )
+
+    def spark_attention_host_need(self, rows: int, cu_seqlens_host: tuple[int, ...]) -> int:
+        """Host-pool bytes this request's Spark RDMA attention exchange will newly take on this rank (rows: this rank's
+        share of the packed sequence; cu_seqlens_host: the packed sequence's (0, live rows, rows)). Closes an exchange
+        prepared for another geometry first, as the first attention call would (every rank runs this at the same point
+        of the request), so its memory is free again. Counts the exchange whenever its path is configured; the
+        per-call admission (check_v2g_route) may still keep a layer off it, in which case the memory stays unused."""
+        ulysses_world, _ = get_ulysses_ctx()
+        ring_world, _ = get_ring_ctx()
+        if not _SPARK_RDMA_ATTENTION or ulysses_world <= 1 or ring_world > 1:
+            return 0
+        attention = next(
+            (
+                block.attn
+                for block in self.blocks
+                if getattr(block.attn, "_attention_backend_enum", None)
+                is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
+            ),
+            None,
+        )
+        if attention is None:
+            return 0
+        from ulysses_head_pipeline.hq_sage import runtime as rdma_runtime
+        from ulysses_head_pipeline.hq_sage.payload import live_prefix
+
+        from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+            get_sp_group,
+        )
+
+        used = live_prefix(tuple(cu_seqlens_host), int(cu_seqlens_host[1]))
+        return rdma_runtime.release_unless(
+            get_sp_group().ulysses_group,
+            (rows, attention.num_heads, attention.head_dim),
+            used,
+            output="e4m3h" if attention._out_proj_takes_head_scaled() else "bf16",
         )
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:

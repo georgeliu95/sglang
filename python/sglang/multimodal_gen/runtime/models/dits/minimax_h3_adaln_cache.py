@@ -903,7 +903,11 @@ class MiniMaxH3AdalnCache(nn.Module):
                 world - 1,
             )
             return
-        from ulysses_head_pipeline.spark_rdma import SparkCommunicator
+        from ulysses_head_pipeline.spark_rdma import (
+            SparkCommunicator,
+            host_bytes,
+            host_pool,
+        )
 
         chunk = _RDMA_CHUNK_BYTES
         index = (
@@ -912,6 +916,12 @@ class MiniMaxH3AdalnCache(nn.Module):
 
         def connect():
             with torch.cuda.device(index):
+                # Its registered staging comes from the host pool: place it before connecting (closed after
+                # each build, the pieces go back to the pool and the next connect reuses them).
+                host_pool.ensure(
+                    host_bytes(world, chunk, torch.uint8, library_path=library),
+                    "MiniMax H3 AdaLN shared build",
+                )
                 return SparkCommunicator(
                     self._share_group,
                     chunk,

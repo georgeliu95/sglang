@@ -425,6 +425,42 @@ def _precompute_refined_prompt_embeds(
     return True
 
 
+def _reserve_spark_host_memory(model, positive) -> None:
+    """Spark RDMA delivery: before this request's inference, make the host pool hold what the request's exchanges
+    will newly take (spark_rdma.host_pool): the attention exchange of this geometry, the per-forward SP logits
+    gather, and the VAE tile gathers (their per-rank size is only known once the tiles are decoded, so they are
+    counted at their communicator's bound). Memory the pool already has free is used as is; otherwise the pool
+    places a new segment now, compacting for it here instead of during the steps."""
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+        nccl_free,
+        pinned_need,
+    )
+
+    if not nccl_free():
+        return
+    from ulysses_head_pipeline.spark_rdma import host_pool
+
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_decode_parallel_group_coordinator,
+        get_sp_group,
+    )
+
+    rows = positive.local_row_slice.stop - positive.local_row_slice.start
+    cu = positive.static_kwargs["packed_seq_params"]["cu_seqlens_q_host"]
+    logits = rows * model.final_layer.logits_columns() * torch.finfo(torch.float32).bits // 8
+    need = model.spark_attention_host_need(rows, cu) + pinned_need(
+        [(get_sp_group(), [logits]), (get_decode_parallel_group_coordinator(), [None])]
+    )
+    placed = host_pool.ensure(need, "MiniMax H3 request")
+    logger.info(
+        "MiniMax H3 request: Spark RDMA host memory %.1f MiB newly needed; %s",
+        need / 2**20,
+        "placed before the steps (larger than the start-up pool's free block)"
+        if placed
+        else "fits the start-up pool",
+    )
+
+
 def _precompute_rope_cache(
     model: Any,
     positive: Any,
@@ -779,6 +815,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 positive,
                 device=device,
             )
+            _reserve_spark_host_memory(model, positive)
             initial_video, initial_audio = _expand_initial_rows(ctx, positive)
             if model.final_layer._pdd_heads is not None:
                 initial_video, initial_audio = _scale_pdd_initial_noise(
