@@ -1089,6 +1089,21 @@ class HeadScaledOperand(NamedTuple):
     head_scale: torch.Tensor
 
 
+def _ulysses_padding_start(rows: int, cu_seqlens_host: tuple[int, ...] | None) -> int | None:
+    """This Ulysses rank's first row of H3's padding document, or None when its shard of ``rows`` rows has none.
+
+    The Ulysses Sage A2A path (FlashInfer's statistics and the Spark RDMA pipeline alike) takes the live prefix
+    cu_seqlens_host[1] as used_sequence and requires every row after it to be zero: K sums, V abs-max and the Q group
+    abs-max are reduced over whole shards. H3's AdaLN shift makes the padding rows nonzero, so they are zeroed first."""
+    if cu_seqlens_host is None or len(cu_seqlens_host) != 3 or cu_seqlens_host[0] != 0:
+        return None
+    world, rank = get_ulysses_ctx()
+    used, total = cu_seqlens_host[1], cu_seqlens_host[2]
+    if total != rows * world or not 0 < used <= total or used >= (rank + 1) * rows:
+        return None
+    return max(used - rank * rows, 0)
+
+
 def _minimax_h3_attention_core_impl(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
@@ -1115,6 +1130,19 @@ def _minimax_h3_attention_core_impl(
     """
 
     _minimax_h3_bind_attention_backend(attention, q.dtype)
+
+    if (
+        kv_stats is None
+        and ulysses_active
+        and not ring_active
+        and attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN_SM120_SAGE_A2A
+    ):
+        # With kv_stats the QKV epilogue already projected the padding rows to zero (MiniMaxH3Attention.forward).
+        pad_from = _ulysses_padding_start(q.shape[0], cu_seqlens_host)
+        if pad_from is not None:
+            q[pad_from:].zero_()
+            k[pad_from:].zero_()
+            v[pad_from:].zero_()
 
     if (
         _SPARK_RDMA_ATTENTION
@@ -1732,6 +1760,15 @@ class MiniMaxH3Attention(nn.Module):
                 if not ulysses_active and cu_seqlens_host is not None and len(cu_seqlens_host) == 3
                 else None
             )
+            pad_from = _ulysses_padding_start(total, cu_seqlens_host) if ulysses_active else None
+            if pad_from is not None:
+                # Ulysses: row scale 0 projects this shard's padding rows to zero (RMSNorm and RoPE keep them zero), so
+                # the epilogue's Sage statistics cover the live rows only (see _ulysses_padding_start). The producer's
+                # scales are left as they are.
+                values, scales = x_prequant
+                scales = scales.clone()
+                scales[pad_from:] = 0
+                x_prequant = (values, scales)
             qkv, kv_stats = self._qkv_norm_rope_projection(
                 x_prequant, rope_cache, k_extremes=ulysses_active, live_rows=live_rows
             )
