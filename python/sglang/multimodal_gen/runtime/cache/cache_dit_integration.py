@@ -141,6 +141,18 @@ def _patch_cache_dit_similarity():
                 prefix=prefix,
             )
 
+        if _host_similarity_group(target_group) is not None:
+            # MiniMax-H3 on the NCCL-free delivery: the first block reported its rows to
+            # an early-decision probe (h3_cache_early_decision), whose exchanges ran over
+            # spark_rdma while the GPU finished the block; same decision quantity.
+            from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
+
+            probe = h3_cache_early_decision.take(t1)
+            if probe is not None:
+                hit, diff = probe.decide(threshold)
+                self.add_residual_diff(diff)
+                return hit
+
         # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
         condition_thresh = self.get_important_condition_threshold()
         if condition_thresh > 0.0:
@@ -722,7 +734,35 @@ def enable_cache_on_transformer(
             # The DiT group spans the CFG ranks (and any TP ranks within them).
             context_manager._sglang_tp_sp_group = get_dit_group()
 
+    if parallelism_config is not None and tp_group is None:
+        _install_early_decision(transformer)
+
     return transformer
+
+
+def _install_early_decision(transformer: torch.nn.Module) -> None:
+    """NCCL-free GB10 delivery (MiniMax-H3, sequence parallel only): Cache-DiT's call of
+    its first block arms an early residual-diff decision (h3_cache_early_decision) when
+    that block can report its FFN rows (MiniMaxH3DiTBlock._cache_early_probe)."""
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if not nccl_free() or get_tp_world_size() != 1:
+        return
+    coordinator = get_sp_group()
+    if coordinator is None or coordinator.world_size not in (2, 4, 8):
+        return
+    from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
+
+    if not any(
+        hasattr(module, "_cache_early_probe") for module in transformer.modules()
+    ):
+        return
+    wrapped = h3_cache_early_decision.install(coordinator)
+    logger.info(
+        "Cache-DiT: early residual-diff decision over spark_rdma (%d block classes wrapped now)",
+        wrapped,
+    )
 
 
 def enable_cache_on_dual_transformer(

@@ -254,14 +254,22 @@ def gate_rmsnorm_indexed_scale_shift_fp8(
     eps: float,
     *,
     out: torch.Tensor | None = None,
+    q_out: torch.Tensor | None = None,
+    s_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The indexed gated residual ``x + bf16(gate[idx] * other)`` (BF16, written to ``out``, which may be ``x``)
     and rmsnorm_indexed_scale_shift_fp8 of it, in one pass: (residual rows, e4m3 rows, fp32 per-row scales).
-    Byte-identical to indexed_gate_bf16 followed by rmsnorm_indexed_scale_shift_fp8(keep_bf16=False)."""
+    Byte-identical to indexed_gate_bf16 followed by rmsnorm_indexed_scale_shift_fp8(keep_bf16=False).
+    ``q_out`` ([rows, dim] e4m3) and ``s_out`` ([rows, 1] fp32), contiguous, receive the quantized rows instead of
+    new tensors, e.g. row slices of one buffer filled by several calls."""
     rows, dim = x.shape
     r = torch.empty_like(x) if out is None else out
-    q = torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device=x.device)
-    s = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+    q = torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device=x.device) if q_out is None else q_out
+    s = torch.empty((rows, 1), dtype=torch.float32, device=x.device) if s_out is None else s_out
+    if q.shape != (rows, dim) or q.dtype != torch.float8_e4m3fn or not q.is_contiguous():
+        raise ValueError(f"q_out must be a contiguous [{rows}, {dim}] float8_e4m3fn tensor")
+    if s.shape != (rows, 1) or s.dtype != torch.float32 or not s.is_contiguous():
+        raise ValueError(f"s_out must be a contiguous [{rows}, 1] float32 tensor")
     with torch.get_device_module().device(x.device):
         _gate_rmsnorm_indexed_scale_shift_fp8_kernel[(rows,)](
             r,

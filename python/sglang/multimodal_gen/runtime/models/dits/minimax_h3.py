@@ -644,9 +644,11 @@ def _gate_rmsnorm_token_fp8(
     indices: torch.Tensor,
     *,
     allow_inplace: bool,
+    prequant_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None:
     """_modulate_gate (BF16 table) followed by _modulate_rmsnorm_token_fp8(keep_bf16=False), in one kernel:
-    (residual rows, (e4m3 rows, fp32 row scales)); None where either fast path would not run."""
+    (residual rows, (e4m3 rows, fp32 row scales)); None where either fast path would not run. prequant_out
+    (e4m3 rows, fp32 row scales) receives the quantized rows instead of new tensors."""
     from sglang.kernels.ops.quantization.token_fp8_fused import (
         can_use_gate_rmsnorm_indexed_scale_shift_fp8,
         gate_rmsnorm_indexed_scale_shift_fp8,
@@ -673,6 +675,8 @@ def _gate_rmsnorm_token_fp8(
         indices,
         eps,
         out=residual if allow_inplace else None,
+        q_out=prequant_out[0] if prequant_out is not None else None,
+        s_out=prequant_out[1] if prequant_out is not None else None,
     )
     return x, (q, s)
 
@@ -2342,6 +2346,9 @@ class MiniMaxH3DiTBlock(nn.Module):
             )
         )
         self.preserve_input_for_cache_dit = False
+        # Set by Cache-DiT's Fn-block call on the steps whose residual-diff decision can be made early
+        # (cache/h3_cache_early_decision.py): the FFN tail then runs in two row batches and reports them.
+        self._cache_early_probe = None
         self.adaln_layer_index = -1
         # position in the model's block stack and the model's chain slot
         self._stack_index = -1
@@ -2360,6 +2367,64 @@ class MiniMaxH3DiTBlock(nn.Module):
             and self.attn.hybrid is None
             and self.attn.to_gate_compress is None
         )
+
+    def _mlp_tail_two_batches(
+        self, x, h_token, gate_mlp, combined_indices, chain, probe, first: int
+    ) -> torch.Tensor:
+        """The token-FP8 FFN tail (fc1 + SwiGLU, fc2, gated residual, and the handoff to the next block's norm1 when
+        the chain has one) over rows [0, first) and then [first, T), reporting the finished rows to Cache-DiT's
+        early-decision probe after each batch. Every step here is row-local and both GEMMs stay on the same CuTe
+        kernel (first_batch_rows keeps both batches at or above its M floor); both batches write their rows of x and
+        of one handed prequant buffer, so x and the prequant hold the bytes of the one-batch tail."""
+        q, s = h_token
+        rows = x.shape[0]
+        successor = chain[0].successor(chain[1]) if chain is not None else None
+        hand = successor is not None and successor[0]._norm1_rows_unread()
+        prequant = (
+            (
+                torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((rows, 1), dtype=torch.float32, device=x.device),
+            )
+            if hand
+            else None
+        )
+        for start, stop in ((0, first), (first, rows)):
+            h = self.mlp((q[start:stop], s[start:stop]))
+            part = x[start:stop]
+            indices = combined_indices[start:stop]
+            handed = None
+            if hand:
+                block, params = successor
+                handed = _gate_rmsnorm_token_fp8(
+                    part,
+                    gate_mlp,
+                    h,
+                    block.norm1,
+                    params[0],
+                    params[1],
+                    indices,
+                    allow_inplace=True,
+                    prequant_out=(prequant[0][start:stop], prequant[1][start:stop]),
+                )
+            if handed is None:
+                hand = False
+                out = _modulate_gate(part, gate_mlp, h, indices, dtype=_BF16_DTYPE)
+            else:
+                out = handed[0]
+            if out.data_ptr() != part.data_ptr():
+                part.copy_(out)
+            if start == 0:
+                probe.first_rows_done(x[:first])
+        probe.all_rows_done(x)
+        if hand:
+            chain[0].pending = (
+                chain[1] + 1,
+                x,
+                _tensor_version(x),
+                combined_indices,
+                prequant,
+            )
+        return x
 
     def forward(
         self,
@@ -2487,6 +2552,19 @@ class MiniMaxH3DiTBlock(nn.Module):
         )
         if gated is not None:
             x, h_token = gated
+            probe = self._cache_early_probe
+            # The probe reads the block input after the block: only with that input preserved (Cache-DiT's
+            # set_cache_dit_input_preservation), which every rank has alike.
+            if probe is not None and self.preserve_input_for_cache_dit and x.dim() == 2 and x.is_contiguous():
+                from sglang.multimodal_gen.runtime.cache.h3_cache_early_decision import (
+                    first_batch_rows,
+                )
+
+                first = first_batch_rows(x.shape[0])
+                if first is not None:
+                    return self._mlp_tail_two_batches(
+                        x, h_token, gate_mlp, combined_indices, chain, probe, first
+                    )
             h = self.mlp(h_token)
             successor = chain[0].successor(chain[1]) if chain is not None else None
             if successor is not None and successor[0]._norm1_rows_unread():

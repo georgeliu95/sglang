@@ -101,3 +101,31 @@ def test_prequantized_rows_give_the_same_linear_output(rows, k, n):
     out = apply_fp8_linear(q, weight, w_scale, input_scale=s, cutlass_fp8_supported=cutlass,
                            use_per_token_if_dynamic=False, pre_quant_output_dtype=torch.bfloat16)
     assert out.dtype == ref.dtype and torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("rows,split", [(4736, 3712), (333, 128)])
+def test_gate_rmsnorm_fp8_row_batches_into_given_buffers(rows, split):
+    """gate_rmsnorm_indexed_scale_shift_fp8 over two row ranges, writing into row slices of caller-provided residual /
+    e4m3 / scale buffers (the H3 block's two-batch FFN tail), gives the bytes of one call over all rows."""
+    from sglang.kernels.ops.quantization.token_fp8_fused import gate_rmsnorm_indexed_scale_shift_fp8
+
+    dim, mods, eps = 5376, 6, 1e-6
+    x = _rows(rows, dim, 2)
+    other = _rows(rows, dim, 3)
+    gate = (torch.randn(mods, dim, device="cuda") * 0.3).bfloat16()
+    w = (torch.rand(dim, device="cuda") + 0.5).bfloat16()
+    shift = (torch.randn(mods, dim, device="cuda") * 0.3).bfloat16()
+    scale = (torch.randn(mods, dim, device="cuda") * 0.3).bfloat16()
+    idx = torch.randint(0, mods, (rows,), device="cuda", dtype=torch.int64)
+    r_ref, q_ref, s_ref = gate_rmsnorm_indexed_scale_shift_fp8(x, gate, other, w, shift, scale, idx, eps)
+    r = torch.empty_like(x)
+    q = torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device="cuda")
+    s = torch.empty((rows, 1), dtype=torch.float32, device="cuda")
+    for a, b in ((0, split), (split, rows)):
+        _, qa, sa = gate_rmsnorm_indexed_scale_shift_fp8(
+            x[a:b], gate, other[a:b], w, shift, scale, idx[a:b], eps, out=r[a:b], q_out=q[a:b], s_out=s[a:b]
+        )
+        assert qa.data_ptr() == q[a:b].data_ptr() and sa.data_ptr() == s[a:b].data_ptr()
+    assert torch.equal(r, r_ref) and _bitwise(q, q_ref) and torch.equal(s, s_ref)
+    with pytest.raises(ValueError):
+        gate_rmsnorm_indexed_scale_shift_fp8(x, gate, other, w, shift, scale, idx, eps, q_out=q[:split])

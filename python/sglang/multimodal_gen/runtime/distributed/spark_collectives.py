@@ -206,6 +206,34 @@ def _gatherer(coordinator: "GroupCoordinator") -> _RankSetGather:
         return gather
 
 
+def small_all_gather_communicator(coordinator: "GroupCoordinator", per_rank: int):
+    """A float32 SparkCommunicator that gathers `per_rank` values from every rank of the
+    coordinator's group, for host-visible control values (the MiniMax-H3 Cache-DiT
+    decision, cache/h3_cache_early_decision.py). The caller keeps it and must create it
+    on every rank in the same order."""
+    if coordinator.world_size not in _SUPPORTED_WORLDS:
+        raise RuntimeError(
+            f"SGLANG_H3_NCCL_FREE: spark_rdma serves 2, 4 or 8 ranks; group "
+            f"{coordinator.unique_name} has {coordinator.world_size}"
+        )
+    device = coordinator.device
+    index = (
+        device.index
+        if isinstance(device, torch.device) and device.index is not None
+        else torch.cuda.current_device()
+    )
+    with _lock:
+        port = _take_ports(coordinator.world_size)
+    return _communicator_class()(
+        coordinator.cpu_group,
+        coordinator.world_size * per_rank,
+        torch.float32,
+        port=port,
+        device=index,
+        idle_backoff_us=(_IDLE_MAX_US, _IDLE_HOT_US),
+    )
+
+
 def spark_all_gather(
     coordinator: "GroupCoordinator", tensor: torch.Tensor, *, host_gate: bool = False
 ) -> torch.Tensor:

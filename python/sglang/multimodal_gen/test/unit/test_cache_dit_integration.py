@@ -669,5 +669,157 @@ class TestCacheDitRealPackageBoundary(unittest.TestCase):
         self.assertEqual(reexport_ok, "True")
 
 
+def _cuda_available() -> bool:
+    try:
+        import torch
+    except ImportError:
+        return False
+    return torch.cuda.is_available()
+
+
+class TestH3EarlyDecision(unittest.TestCase):
+    """MiniMax-H3's early residual-diff decision (runtime/cache/h3_cache_early_decision.py) on one GPU, with a
+    one-rank all-gather standing in for spark_rdma."""
+
+    ROWS, COLS, THRESHOLD = 4736, 512, 0.04
+
+    class _OneRankGather:
+        def __init__(self):
+            import torch
+
+            self.device = torch.device("cuda", torch.cuda.current_device())
+            self.calls = 0
+
+        def all_gather(self, source, output):
+            self.calls += 1
+            output.copy_(source)
+
+    def _tensors(self, seed, first_scale, rest_scale, first):
+        """t1, the block input and an output whose residual is t1 plus noise of the given scales (relative to the
+        mean |t1| of about 0.8, so the residual diff is roughly the scale) in rows [0, first) and the rest."""
+        import torch
+
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        shape = (self.ROWS, self.COLS)
+        t1 = torch.randn(shape, device="cuda", generator=gen).to(torch.bfloat16)
+        block_input = torch.randn(shape, device="cuda", generator=gen).to(
+            torch.bfloat16
+        )
+        scale = torch.full((self.ROWS, 1), rest_scale, device="cuda")
+        scale[:first] = first_scale
+        t2 = (t1.float() + torch.randn(shape, device="cuda", generator=gen) * scale).to(
+            torch.bfloat16
+        )
+        return t1, block_input, (block_input.float() + t2.float()).to(torch.bfloat16)
+
+    @unittest.skipUnless(_cuda_available(), "needs a CUDA device")
+    def test_sums_and_decisions(self):
+        """The sums kernel against float64; each decision is the full residual diff's, a miss the first batch proves
+        takes one exchange, the rest two; probes whose block reported nothing leave the slots usable."""
+        import torch
+
+        from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision as early
+
+        self.assertEqual(early.first_batch_rows(self.ROWS), 3712)
+        self.assertEqual(early.first_batch_rows(2048), 1024)
+        self.assertIsNone(early.first_batch_rows(2000))
+        first = early.first_batch_rows(self.ROWS)
+        with torch.inference_mode():
+            t1, block_input, output = self._tensors(7, 0.05, 0.03, first)
+            elements = (t1 - (output - block_input)).abs().double()
+            result = torch.empty(2, dtype=torch.float32, device="cuda")
+            for rows, magnitude in (((0, first), True), ((first, self.ROWS), False)):
+                early.residual_sums(t1, output, block_input, rows, magnitude, result)
+                diff, mag = result.tolist()
+                self.assertAlmostEqual(
+                    diff / elements[rows[0] : rows[1]].sum().item(), 1.0, delta=1e-5
+                )
+                self.assertAlmostEqual(
+                    mag,
+                    t1.abs().double().sum().item() if magnitude else 0.0,
+                    delta=1e-5 * mag,
+                )
+
+            # (first-batch scale, last-rows scale): hits near and far from the threshold, a miss the first batch
+            # proves, misses that need the last rows, mixed cases around the threshold.
+            cases = [
+                (0.001, 0.001),
+                (0.035, 0.035),
+                (1.0, 0.001),
+                (0.045, 0.045),
+                (0.03, 0.06),
+                (0.045, 0.02),
+                (0.06, 0.001),
+                (0.02, 0.2),
+            ]
+            comm = self._OneRankGather()
+            exchange = early._Exchange(comm, 1)
+            for _ in range(3):  # unreported probes
+                early.DecisionProbe(exchange, t1, block_input, self.THRESHOLD)
+            self.assertEqual(comm.calls, 0)
+            proven = set()
+            for seed, (first_scale, rest_scale) in enumerate(cases):
+                with self.subTest(first_scale=first_scale, rest_scale=rest_scale):
+                    t1, block_input, output = self._tensors(
+                        10 + seed, first_scale, rest_scale, first
+                    )
+                    reference = (
+                        (t1 - (output - block_input)).abs().double().sum()
+                        / t1.abs().double().sum()
+                    ).item()
+                    probe = early.DecisionProbe(
+                        exchange, t1, block_input, self.THRESHOLD
+                    )
+                    calls = comm.calls
+                    probe.first_rows_done(output[:first])
+                    probe.all_rows_done(output)
+                    hit, diff = probe.decide(self.THRESHOLD)
+                    if abs(reference / self.THRESHOLD - 1) > 1e-4:
+                        self.assertEqual(hit, reference < self.THRESHOLD)
+                    if (
+                        comm.calls - calls == 1
+                    ):  # proven by the first batch: a lower bound of the full diff
+                        proven.add((first_scale, rest_scale))
+                        self.assertFalse(hit)
+                        self.assertLessEqual(diff, reference * (1 + 1e-5))
+                    else:
+                        self.assertEqual(comm.calls - calls, 2)
+                        self.assertAlmostEqual(diff / reference, 1.0, delta=1e-5)
+            # The first batch (78 % of the rows) alone reaches the threshold only in these two.
+            self.assertEqual(proven, {(1.0, 0.001), (0.06, 0.001)})
+
+    def test_wrapped_fn_call_arms_only_blocks_that_report_rows(self):
+        """The class-level wrapper of Cache-DiT's call_Fn_blocks sets the probe on the first block during the call and
+        clears it after; a block without _cache_early_probe keeps the plain call; wrapping twice is a no-op."""
+        from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision as early
+
+        class _H3Block:
+            _cache_early_probe = None
+
+        seen = []
+
+        class _Cached:
+            def __init__(self, block):
+                self.block = block
+
+            def _Fn_blocks(self):
+                return [self.block]
+
+            def call_Fn_blocks(self, hidden_states, *args, **kwargs):
+                seen.append(getattr(self.block, "_cache_early_probe", "absent"))
+                return hidden_states, None
+
+        armed = object()
+        with patch.object(early, "arm", lambda cached, hidden, coordinator: armed):
+            self.assertEqual(early.wrap_call_Fn_blocks(_Cached, coordinator=None), 1)
+            self.assertEqual(early.wrap_call_Fn_blocks(_Cached, coordinator=None), 0)
+            h3 = _Cached(_H3Block())
+            self.assertEqual(h3.call_Fn_blocks("x"), ("x", None))
+            self.assertIs(seen[-1], armed)
+            self.assertIsNone(h3.block._cache_early_probe)
+            _Cached(object()).call_Fn_blocks("y")
+            self.assertEqual(seen[-1], "absent")
+
+
 if __name__ == "__main__":
     unittest.main()
