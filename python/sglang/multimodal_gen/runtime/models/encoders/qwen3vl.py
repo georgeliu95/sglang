@@ -508,8 +508,18 @@ class Qwen3VLTextModel(nn.Module):
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
 
+        # Optional layer split (set on the config by a caller that runs this
+        # stack as one stage of a layer pipeline): only layers in
+        # [start, end) are built, the others are placeholders that hold no
+        # weights; the token embedding is built only when asked.
+        layer_range = getattr(config, "sgl_layer_range", None)
+        self.layer_range = (
+            (0, config.num_hidden_layers) if layer_range is None else tuple(layer_range)
+        )
         embedding_prefix = add_prefix("embed_tokens", prefix)
-        if quant_config is not None and quant_config.quantizes_embedding(
+        if not getattr(config, "sgl_build_embedding", True):
+            self.embed_tokens = None
+        elif quant_config is not None and quant_config.quantizes_embedding(
             embedding_prefix
         ):
             self.embed_tokens = VocabParallelEmbedding(
@@ -523,15 +533,20 @@ class Qwen3VLTextModel(nn.Module):
             self.embed_tokens = nn.Embedding(
                 config.vocab_size, config.hidden_size, self.padding_idx
             )
+        start, end = self.layer_range
         self.layers = nn.ModuleList(
             [
-                Qwen3VLTextDecoderLayer(
-                    config,
-                    layer_idx,
-                    quant_config=quant_config,
-                    use_weight_only_fp8=use_weight_only_fp8,
-                    use_tensor_parallel=use_tensor_parallel,
-                    prefix=add_prefix(f"layers.{layer_idx}", prefix),
+                (
+                    Qwen3VLTextDecoderLayer(
+                        config,
+                        layer_idx,
+                        quant_config=quant_config,
+                        use_weight_only_fp8=use_weight_only_fp8,
+                        use_tensor_parallel=use_tensor_parallel,
+                        prefix=add_prefix(f"layers.{layer_idx}", prefix),
+                    )
+                    if start <= layer_idx < end
+                    else nn.Identity()
                 )
                 for layer_idx in range(config.num_hidden_layers)
             ]
@@ -617,8 +632,17 @@ class Qwen3VLTextModel(nn.Module):
 
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
-        # decoder layers
-        for layer_idx, decoder_layer in enumerate(self.layers):
+        # decoder layers (this stage's range; all of them unless split)
+        start, end = self.layer_range
+        if deepstack_visual_embeds is not None and (
+            start > 0 or end < len(deepstack_visual_embeds)
+        ):
+            raise ValueError(
+                "deepstack visual embeddings must be added by one stage that "
+                f"runs decoder layers 0..{len(deepstack_visual_embeds) - 1}"
+            )
+        for layer_idx in range(start, end):
+            decoder_layer = self.layers[layer_idx]
             hidden_states = decoder_layer(
                 hidden_states,
                 attention_mask=attention_mask,
@@ -642,7 +666,8 @@ class Qwen3VLTextModel(nn.Module):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
-        hidden_states = self.norm(hidden_states)
+        if end == len(self.layers):
+            hidden_states = self.norm(hidden_states)
 
         if not return_dict:
             return tuple(
@@ -700,11 +725,16 @@ class Qwen3VLModel(QwenVLModelBase):
             if quant_config is not None and quant_config.supports_srt_linear_layers
             else None
         )
-        self.visual = Qwen3VLVisionTransformer(
-            config.vision_config,
-            quant_config=vision_quant_config,
-            prefix=add_prefix("visual", prefix),
-            replicated=vision_replicated,
+        # A later stage of a layer-split language stack needs no vision tower.
+        self.visual = (
+            Qwen3VLVisionTransformer(
+                config.vision_config,
+                quant_config=vision_quant_config,
+                prefix=add_prefix("visual", prefix),
+                replicated=vision_replicated,
+            )
+            if getattr(config, "sgl_build_visual", True)
+            else None
         )
         self.language_model = Qwen3VLTextModel(
             config.text_config,

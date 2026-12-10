@@ -320,6 +320,22 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             # decoder; memory mode keeps the one-tile recipe at every tier.
             self.vae_config.decoder_tile_batch = 1
             self.vae_config.window_batch = 1
+        from sglang.multimodal_gen import envs
+
+        if envs.SGLANG_H3_TEXT_ENCODER_PP:
+            # Each rank keeps its layer slice resident from startup; streaming
+            # or offloading the text encoder contradicts the split.
+            from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+                RESIDENT,
+            )
+
+            mode = server_args.residency_mode("text_encoder")
+            if mode != RESIDENT:
+                raise ValueError(
+                    "SGLANG_H3_TEXT_ENCODER_PP keeps the text encoder's layer slices "
+                    f"resident, but its residency is {mode!r}: drop text_encoder from "
+                    "layerwise_offload_components and set text_encoder_cpu_offload=False"
+                )
         if current_platform.is_mps():
             required_components = (
                 "transformer",

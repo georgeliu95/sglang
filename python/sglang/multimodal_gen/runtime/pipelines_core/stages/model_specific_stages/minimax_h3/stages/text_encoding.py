@@ -142,7 +142,10 @@ class MiniMaxH3TextEncodingStage(TextEncodingStage):
             return []
 
         encoder_config = server_args.pipeline_config.text_encoder_configs[0]
-        dp_group = self._text_encode_dp_group(
+        # A text encoder split into a layer pipeline over the replica needs every
+        # rank in every encode: no presentation goes to one copy alone.
+        pipelined = getattr(self.text_encoder, "_pipeline", None) is not None
+        dp_group = None if pipelined else self._text_encode_dp_group(
             server_args,
             encoder_config,
             len(grouped),

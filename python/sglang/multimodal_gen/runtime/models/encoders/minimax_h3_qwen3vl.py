@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -57,6 +60,83 @@ def _is_unconsumed_checkpoint_weight(name: str, selected_layer: int) -> bool:
         return True
     match = _LAYER_WEIGHT_RE.match(name)
     return bool(match and int(match.group(1)) >= selected_layer)
+
+
+def _pipeline_layer_ranges(num_layers: int, world: int) -> list[tuple[int, int]]:
+    """Contiguous layer ranges per stage; the last stages take the remainder
+    (stage 0 also holds the token embedding and the vision tower)."""
+    base, extra = divmod(num_layers, world)
+    ranges, start = [], 0
+    for stage in range(world):
+        count = base + (1 if stage >= world - extra else 0)
+        ranges.append((start, start + count))
+        start += count
+    return ranges
+
+
+@dataclass(frozen=True)
+class _PipelineStage:
+    """This rank's place in the text encoder's layer pipeline (SGLANG_H3_TEXT_ENCODER_PP)."""
+
+    group: Any  # the replica group's Gloo CPU group
+    ranks: tuple[int, ...]  # global ranks, stage order
+    index: int
+    ranges: tuple[tuple[int, int], ...]
+
+    @property
+    def layers(self) -> tuple[int, int]:
+        return self.ranges[self.index]
+
+    @property
+    def last(self) -> bool:
+        return self.index == len(self.ranks) - 1
+
+
+def _pipeline_stage(num_layers: int) -> "_PipelineStage | None":
+    """SGLANG_H3_TEXT_ENCODER_PP: split the language layers over the request's
+    replica group, each rank keeping its contiguous slice resident; None when
+    off, on one rank, with tensor parallelism, or when not resident."""
+    from sglang.multimodal_gen import envs
+
+    if not envs.SGLANG_H3_TEXT_ENCODER_PP:
+        return None
+    from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+        RESIDENT,
+    )
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    server_args = get_global_server_args()
+    if (
+        server_args.residency_mode("text_encoder") != RESIDENT
+        or (server_args.tp_size or 1) > 1
+    ):
+        return None
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_replica_group,
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized():
+        raise RuntimeError(
+            "SGLANG_H3_TEXT_ENCODER_PP needs the model-parallel groups before the "
+            "text encoder is built"
+        )
+    group = get_replica_group()
+    if group.world_size == 1:
+        return None
+    if group.world_size > num_layers:
+        raise ValueError(
+            f"SGLANG_H3_TEXT_ENCODER_PP: {group.world_size} ranks for {num_layers} layers"
+        )
+    return _PipelineStage(
+        group=group.cpu_group,
+        ranks=tuple(group.ranks),
+        index=group.rank_in_group,
+        ranges=tuple(_pipeline_layer_ranges(num_layers, group.world_size)),
+    )
+
+
+_MASK_DTYPES = (torch.long, torch.bool, torch.int32, torch.float32, torch.bfloat16)
 
 
 class _FrozenLinear(nn.Module):
@@ -265,9 +345,19 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
 
     def should_materialize_checkpoint_weight(self, name: str) -> bool:
         name = _map_checkpoint_name(name)
-        return (
-            "rotary_emb.inv_freq" not in name
-            and not _is_unconsumed_checkpoint_weight(name, self.selected_lm_layer)
+        if "rotary_emb.inv_freq" in name or _is_unconsumed_checkpoint_weight(
+            name, self.selected_lm_layer
+        ):
+            return False
+        stage = getattr(self, "_pipeline", None)
+        if stage is None:
+            return True
+        match = _LAYER_WEIGHT_RE.match(name)
+        if match:
+            start, end = stage.layers
+            return start <= int(match.group(1)) < end
+        return stage.index == 0 or not name.startswith(
+            ("model.visual.", "model.language_model.embed_tokens.")
         )
 
     def __init__(self, config: MiniMaxH3Qwen3VLConfig) -> None:
@@ -279,6 +369,13 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 "MiniMax H3 Qwen3-VL language-layer configuration is "
                 f"inconsistent: {selected_layer} vs {int(arch.num_hidden_layers)}"
             )
+        self._pipeline = _pipeline_stage(selected_layer)
+        if self._pipeline is not None:
+            # Only this stage's layers (and on stage 0 the token embedding and
+            # the vision tower) are built and loaded: placeholders elsewhere.
+            arch.text_config.sgl_layer_range = self._pipeline.layers
+            arch.text_config.sgl_build_embedding = self._pipeline.index == 0
+            arch.sgl_build_visual = self._pipeline.index == 0
         self.model = Qwen3VLModel(
             arch,
             quant_config=config.quant_config,
@@ -428,7 +525,10 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             )
             call_kwargs["video_grid_thw"] = host_video_grid_thw
 
-        hidden = self(**call_kwargs).last_hidden_state[0]
+        if self._pipeline is None:
+            hidden = self(**call_kwargs).last_hidden_state[0]
+        else:
+            hidden = self._pipeline_encode_cached(call_kwargs, int(ids.shape[1]))[0]
         if self.conditioning_projection is not None:
             hidden = self.conditioning_projection(hidden)
         hidden = hidden.to(torch.bfloat16)
@@ -439,6 +539,151 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 f"expected {expected_shape}"
             )
         return hidden
+
+    def _pipeline_encode_cached(
+        self, call_kwargs: dict[str, Any], tokens: int
+    ) -> torch.Tensor:
+        """The pipelined encode under the conditioning cache, as one entry.
+
+        Every rank caches the final output under the same key, and the replica
+        group agrees on hit or miss (over its Gloo CPU group) before any stage
+        runs, so no rank leaves the pipeline while another waits in it. Inside,
+        stage 0's own forward bypasses the module-level cache: its hook must see
+        the language model's inputs on every encode.
+        """
+        from sglang.multimodal_gen.runtime.cache import conditioning
+        from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+            get_replica_group,
+        )
+
+        def compute() -> torch.Tensor:
+            token = conditioning._stage_encoder.set(self)
+            try:
+                return self._pipeline_encode(call_kwargs, tokens)
+            finally:
+                conditioning._stage_encoder.reset(token)
+
+        cache = conditioning._inference_cache(self)
+        if cache is None:
+            return compute()
+        return cache.run(
+            self, "pipeline_encode", (), call_kwargs, compute, get_replica_group()
+        )
+
+    def _pipeline_encode(self, call_kwargs: dict[str, Any], tokens: int) -> torch.Tensor:
+        """Run the language layers as a pipeline over the replica's ranks.
+
+        Every rank of the replica calls this for the same prompt (the stage
+        already makes every rank encode). Stage 0 runs the model's own forward
+        (embedding, vision tower, deepstack, position ids) through its layers;
+        each later stage receives the hidden states with the exact position ids
+        and attention mask the language stack was called with, runs its layers,
+        and passes them on. The last stage's output reaches every rank. Each
+        layer sees the inputs of the unsplit forward, so the result is the same.
+        """
+        stage = self._pipeline
+        language_model = self.model.language_model
+        hidden_size = int(language_model.config.hidden_size)
+        if stage.index == 0:
+            captured: dict[str, Any] = {}
+
+            def capture(_module, _args, kwargs):
+                captured["position_ids"] = kwargs.get("position_ids")
+                captured["attention_mask"] = kwargs.get("attention_mask")
+
+            handle = language_model.register_forward_pre_hook(capture, with_kwargs=True)
+            try:
+                hidden = self(**call_kwargs).last_hidden_state
+            finally:
+                handle.remove()
+            position_ids = captured["position_ids"]
+            attention_mask = captured["attention_mask"]
+        else:
+            hidden, position_ids, attention_mask = self._pipeline_receive(
+                stage.ranks[stage.index - 1], tokens, hidden_size
+            )
+            hidden = language_model(
+                input_ids=None,
+                inputs_embeds=hidden,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+                output_attentions=False,
+                output_hidden_states=False,
+                return_dict=True,
+            ).last_hidden_state
+        if not stage.last:
+            self._pipeline_send(
+                stage.ranks[stage.index + 1], hidden, position_ids, attention_mask
+            )
+        # The output to every rank of the replica, from the last stage. Gloo
+        # moves the bf16 bytes as uint8 (it has no bf16/int16 broadcast).
+        out = torch.empty((1, tokens, 2 * hidden_size), dtype=torch.uint8)
+        if stage.last:
+            out.copy_(hidden.contiguous().view(torch.uint8).cpu())
+        dist.broadcast(out, src=stage.ranks[-1], group=stage.group)
+        return out.view(torch.bfloat16).to(self.device)
+
+    def _pipeline_send(
+        self,
+        dst: int,
+        hidden: torch.Tensor,
+        position_ids: torch.Tensor | None,
+        attention_mask: torch.Tensor | None,
+    ) -> None:
+        if hidden.dtype != torch.bfloat16:
+            raise ValueError(f"text encoder pipeline carries bf16, got {hidden.dtype}")
+        # header: [pos ndim, pos shape x5, mask ndim, mask shape x4, mask dtype]
+        if position_ids is not None and position_ids.ndim > 5:
+            raise ValueError(f"position_ids ndim {position_ids.ndim} > 5")
+        if attention_mask is not None and attention_mask.ndim > 4:
+            raise ValueError(f"attention_mask ndim {attention_mask.ndim} > 4")
+        header = torch.zeros(12, dtype=torch.long)
+        for base, tensor in ((0, position_ids), (6, attention_mask)):
+            if tensor is not None:
+                header[base] = tensor.ndim
+                header[base + 1 : base + 1 + tensor.ndim] = torch.tensor(tensor.shape)
+                if base == 6:
+                    header[11] = _MASK_DTYPES.index(tensor.dtype)
+        group = self._pipeline.group
+        dist.send(header, dst=dst, group=group)
+        dist.send(hidden.contiguous().view(torch.uint8).cpu(), dst=dst, group=group)
+        if position_ids is not None:
+            dist.send(position_ids.to("cpu", torch.long).contiguous(), dst=dst, group=group)
+        if attention_mask is not None:
+            # raw bytes: an additive float mask must arrive unchanged
+            dist.send(
+                attention_mask.contiguous().cpu().reshape(-1).view(torch.uint8),
+                dst=dst,
+                group=group,
+            )
+
+    def _pipeline_receive(self, src: int, tokens: int, hidden_size: int):
+        group = self._pipeline.group
+        header = torch.empty(12, dtype=torch.long)
+        dist.recv(header, src=src, group=group)
+        hidden = torch.empty((1, tokens, 2 * hidden_size), dtype=torch.uint8)
+        dist.recv(hidden, src=src, group=group)
+        tensors = []
+        for base in (0, 6):
+            ndim = int(header[base])
+            if ndim == 0:
+                tensors.append(None)
+                continue
+            shape = tuple(int(v) for v in header[base + 1 : base + 1 + ndim])
+            if base == 0:
+                value = torch.empty(shape, dtype=torch.long)
+                dist.recv(value, src=src, group=group)
+            else:
+                dtype = _MASK_DTYPES[int(header[11])]
+                raw = torch.empty(
+                    math.prod(shape) * torch.empty((), dtype=dtype).element_size(),
+                    dtype=torch.uint8,
+                )
+                dist.recv(raw, src=src, group=group)
+                value = raw.view(dtype).reshape(shape)
+            tensors.append(value.to(self.device))
+        return hidden.view(torch.bfloat16).to(self.device), tensors[0], tensors[1]
 
     def load_weights(
         self,

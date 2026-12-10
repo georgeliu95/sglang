@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int = 4
     SGLANG_H3_NCCL_FREE: bool = False
     SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
+    SGLANG_H3_TEXT_ENCODER_PP: bool = False
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None = None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
@@ -431,6 +432,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_H3_SPARK_COLLECTIVES_PORT": _lazy_int(
         "SGLANG_H3_SPARK_COLLECTIVES_PORT", 20901
     ),
+    # MiniMax H3 text encoder as a layer pipeline over the request's replica
+    # group: each rank builds, loads at startup and keeps resident only its
+    # contiguous slice of the language layers (stage 0 also the token embedding
+    # and the vision tower); an encode passes the hidden states from stage to
+    # stage over Gloo and the last stage's output reaches every rank. Each layer
+    # sees the unsplit forward's inputs, so the output is unchanged. Needs the
+    # text encoder resident (no layerwise/CPU offload).
+    "SGLANG_H3_TEXT_ENCODER_PP": _lazy_bool("SGLANG_H3_TEXT_ENCODER_PP"),
     # Fraction of denoising steps that run both CFG branches before reusing the
     # last conditional-minus-unconditional residual. Keep 1.0 to disable.
     "SGLANG_DIFFUSION_CFG_GATE_STEP": _lazy_float(
