@@ -93,13 +93,21 @@ _HARDWARE_SUPPORT: dict[tuple, bool] = {}
 def _hardware_supported_by_all_ranks(group, device):
     # Negotiate once: a rank-local architecture rejection could leave peers
     # entering prepared collectives on a mixed-GPU group.
+    import os
+
     import torch.distributed as dist
 
-    key = (group, device)
+    from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
+        is_gb10_delivery_capability,
+    )
+
+    gb10_delivery = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+    key = (group, device, gb10_delivery)
     if key not in _HARDWARE_SUPPORT:
-        supported = torch.version.hip is None and torch.cuda.get_device_capability(
-            device
-        ) == (12, 0)
+        capability = torch.cuda.get_device_capability(device)
+        supported = torch.version.hip is None and (
+            capability == (12, 0) or is_gb10_delivery_capability(capability)
+        )
         vote = torch.tensor([int(supported)], dtype=torch.int32, device=device)
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
         _HARDWARE_SUPPORT[key] = bool(vote.item())

@@ -1204,6 +1204,19 @@ def _minimax_h3_attention_core_impl(
         )
         if out is not None:
             return out
+        from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
+            is_gb10_delivery_capability,
+        )
+
+        if (
+            attention.prefix.startswith("blocks.")
+            and q.is_cuda
+            and is_gb10_delivery_capability(torch.cuda.get_device_capability(q.device))
+            and get_ulysses_ctx()[0] == 8
+        ):
+            raise RuntimeError(
+                "GB10 8-GPU delivery profile: prepared Sage QKV route declined"
+            )
 
     if (
         ulysses_active

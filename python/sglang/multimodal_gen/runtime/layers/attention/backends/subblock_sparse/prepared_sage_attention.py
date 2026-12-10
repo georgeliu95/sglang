@@ -60,12 +60,20 @@ def _dequantize_for_routing(
 class PreparedSubBlockSageAttention:
     """Route and consume prepared INT8/FP8 operands without requantization.
 
-    The caller admits only sparse steps; dense warmup retains the native path.
+    Supports both sparse SubBlock steps and dense CAKE fallback (when the
+    optional ``sageattention`` package is unavailable for dense warmup steps).
     """
 
-    def __init__(self, schedule: SubBlockSparseSchedule, query_block_mask=None):
+    def __init__(
+        self,
+        schedule: SubBlockSparseSchedule,
+        query_block_mask=None,
+        *,
+        dense: bool = False,
+    ):
         self.schedule = schedule
-        self.query_block_mask = query_block_mask
+        self.query_block_mask = None if dense else query_block_mask
+        self.dense = dense
         self.router = SubBlockRouter(n_k=schedule.n_k, n_q=schedule.n_q)
 
     def __call__(self, operands: UlyssesQKV, *, softmax_scale: float) -> torch.Tensor:
@@ -96,6 +104,28 @@ class PreparedSubBlockSageAttention:
             q_bhsd, k_bhsd, v_bhds, qs, ks = pack_cake_operands(
                 q_int8, k_int8, v_fp8, q_scale, k_scale, used_sequence
             )
+        else:
+            q_bhsd = q_int8[:, :used_sequence].transpose(1, 2).contiguous()
+            k_bhsd = k_int8[:, :used_sequence].transpose(1, 2).contiguous()
+            v_slots = (used_sequence + BLOCK - 1) // BLOCK * BLOCK
+            v_bhds = v_fp8[..., :v_slots].transpose(1, 2).contiguous()
+            qs = q_scale[:, :, : (used_sequence + 127) // 128 * 4].contiguous()
+            ks = k_scale[:, :, : (used_sequence + BLOCK - 1) // BLOCK].contiguous()
+        batch, heads = q_bhsd.shape[:2]
+        num_blocks = (used_sequence + BLOCK - 1) // BLOCK
+        if self.dense:
+            index = (
+                torch.arange(num_blocks, device=q_bhsd.device, dtype=torch.int32)
+                .view(1, 1, 1, num_blocks)
+                .expand(batch, heads, num_blocks, num_blocks)
+                .contiguous()
+            )
+            topk = num_blocks
+            logger.info_once(
+                f"Prepared Sage CAKE dense active: S={used_sequence} heads={heads} "
+                f"blocks={num_blocks}"
+            )
+        elif fused:
             index, topk = route_prequantized(
                 q_int8,
                 k_int8,
@@ -106,13 +136,11 @@ class PreparedSubBlockSageAttention:
                 self.schedule.sparsity,
                 softmax_scale,
             )
+            logger.info_once(
+                f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
+                f"keeping {topk}/{num_blocks} key blocks per sparse query block"
+            )
         else:
-            q_bhsd = q_int8[:, :used_sequence].transpose(1, 2).contiguous()
-            k_bhsd = k_int8[:, :used_sequence].transpose(1, 2).contiguous()
-            v_slots = (used_sequence + BLOCK - 1) // BLOCK * BLOCK
-            v_bhds = v_fp8[..., :v_slots].transpose(1, 2).contiguous()
-            qs = q_scale[:, :, : (used_sequence + 127) // 128 * 4].contiguous()
-            ks = k_scale[:, :, : (used_sequence + BLOCK - 1) // BLOCK].contiguous()
             q_route, k_route = _dequantize_for_routing(q_bhsd, k_bhsd, ks)
             plan = self.router.route(
                 q_route.transpose(1, 2),
@@ -121,12 +149,10 @@ class PreparedSubBlockSageAttention:
                 softmax_scale=softmax_scale,
             )
             index, topk = plan.index, plan.topk
-        batch, heads = q_bhsd.shape[:2]
-        num_blocks = (used_sequence + BLOCK - 1) // BLOCK
-        logger.info_once(
-            f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
-            f"keeping {topk}/{num_blocks} key blocks per sparse query block"
-        )
+            logger.info_once(
+                f"Prepared Sage SubBlock active: S={used_sequence} heads={heads} "
+                f"keeping {topk}/{num_blocks} key blocks per sparse query block"
+            )
         block_counts = None
         if self.query_block_mask is not None:
             if fused:
@@ -199,17 +225,19 @@ def prepared_subblock_sage_attention_forward(
 ):
     """Return rank-local output, or decline before prepared QKV exchange.
 
-    SM120 Sage DiT warmup/skipped steps use dense Sage; admitted sparse
-    steps use the SubBlock/CAKE consumer with the same prepared transport.
-    Once prepare/scatter starts, errors propagate on this path.
+    SM120/SM121 Sage DiT warmup/skipped steps use dense SageAttention when
+    installed, or dense CAKE over the same prepared FlashInfer Sage2 exchange
+    when ``sageattention`` is not installed; admitted sparse steps use the
+    SubBlock/CAKE consumer. Once prepare/scatter starts, errors propagate.
     """
     if not impl.schedule.quantize_before_a2a:
         return None
-    if (
+    run_dense = (
         not impl.layer_enabled
         or not impl._step_enabled()
         or max_seqlen < impl.schedule.min_seq_len
-    ):
+    )
+    if run_dense:
         dense_impl = getattr(impl, "dense_impl", None)
         if not getattr(dense_impl, "quantize_before_a2a", False):
             return None
@@ -217,17 +245,20 @@ def prepared_subblock_sage_attention_forward(
             prepared_dense_sage_attention_forward,
         )
 
-        return prepared_dense_sage_attention_forward(
-            query,
-            key,
-            value,
-            impl=dense_impl,
-            cu_seqlens_host=cu_seqlens_host,
-            max_seqlen=max_seqlen,
-            ulysses_active=ulysses_active,
-            ring_active=ring_active,
-            transport=transport,
-        )
+        try:
+            return prepared_dense_sage_attention_forward(
+                query,
+                key,
+                value,
+                impl=dense_impl,
+                cu_seqlens_host=cu_seqlens_host,
+                max_seqlen=max_seqlen,
+                ulysses_active=ulysses_active,
+                ring_active=ring_active,
+                transport=transport,
+            )
+        except ImportError:
+            pass
     from sglang.multimodal_gen.runtime.distributed import sage_ulysses
     from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
         resolve_prepared_sage_route,
@@ -251,20 +282,23 @@ def prepared_subblock_sage_attention_forward(
     used = cu_seqlens_host[1]
     blocks = (used + BLOCK - 1) // BLOCK
     world = cu_seqlens_host[2] // query.shape[0]
-    if (query.shape[1] // world) * blocks * blocks > 2**29:
-        logger.info_once(
-            "Prepared SubBlock Sage declined: routing metadata exceeds per-call limit"
-        )
-        return None
-    if (
-        query_block_mask is None
-        or query_block_mask.numel() != (used + BLOCK - 1) // BLOCK
-    ):
-        raise ValueError(
-            "H3 prepared Sage QKV requires the live sparse query-block mask"
-        )
+    if not run_dense:
+        if (query.shape[1] // world) * blocks * blocks > 2**29:
+            logger.info_once(
+                "Prepared SubBlock Sage declined: routing metadata exceeds per-call limit"
+            )
+            return None
+        if (
+            query_block_mask is None
+            or query_block_mask.numel() != (used + BLOCK - 1) // BLOCK
+        ):
+            raise ValueError(
+                "H3 prepared Sage QKV requires the live sparse query-block mask"
+            )
     attention = partial(
-        PreparedSubBlockSageAttention(impl.schedule, query_block_mask),
+        PreparedSubBlockSageAttention(
+            impl.schedule, query_block_mask, dense=run_dense
+        ),
         softmax_scale=impl.softmax_scale,
     )
     result = sage_ulysses.prepared_sage_ulysses_forward(
@@ -276,5 +310,8 @@ def prepared_subblock_sage_attention_forward(
         attention=attention,
         transport=transport,
     )
-    logger.info_once("MiniMax H3 prepared Sage QKV + CAKE SSA active: input a2a=nccl")
+    logger.info_once(
+        "MiniMax H3 prepared Sage QKV + CAKE %s active: input a2a=nccl",
+        "dense" if run_dense else "SSA",
+    )
     return result

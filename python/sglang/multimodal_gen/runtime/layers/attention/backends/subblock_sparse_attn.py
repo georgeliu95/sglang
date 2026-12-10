@@ -114,7 +114,10 @@ _DIT_LAYER_PREFIX = re.compile(r"^blocks\.(\d+)\.")
 
 def _sage_key_block_size() -> int:
     # Resolve on the worker's current device, after device initialization.
-    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0):
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() in (
+        (12, 0),
+        (12, 1),
+    ):
         return SUBBLOCK_SPARSE_BLOCK_SIZE
     return SAGE_FP8_SM90_KEY_BLOCK_SIZE
 
@@ -338,13 +341,13 @@ def _get_subblock_sparse_attention_runner(
                 "counts and partial blocks; use compute_mode='bf16'."
             )
         return _sm100_sparse_attention
-    if capability == (12, 0):
+    if capability in ((12, 0), (12, 1)):
         if compute_mode == "sage_fp8":
             return _sm120_sage_fp8_sparse_attention
         return _sm120_sparse_attention
     raise RuntimeError(
-        "SubBlock sparse attention supports compute capability 9.0, 10.0, or 12.0; "
-        f"this tensor is on a {capability[0]}.{capability[1]} device."
+        "SubBlock sparse attention supports compute capability 9.0, 10.0, 12.0, "
+        f"or 12.1; this tensor is on a {capability[0]}.{capability[1]} device."
     )
 
 
@@ -557,7 +560,7 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
             and dense_sage
             and self.layer_idx is not None
             and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (12, 0)
+            and torch.cuda.get_device_capability() in ((12, 0), (12, 1))
         ):
             from sglang.multimodal_gen.runtime.layers.attention.backends.sage_attn import (
                 SageAttentionImpl,

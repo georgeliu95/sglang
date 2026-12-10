@@ -1035,6 +1035,76 @@ def test_validate_server_args_requires_packed_varlen_backend():
         with pytest.raises(ValueError, match="does not implement packed varlen"):
             MiniMaxH3PipelineConfig.validate_server_args(config, server_args)
 
+
+class _Gb10Capability:
+    def to_int(self) -> int:
+        return 121
+
+
+@pytest.mark.parametrize("num_gpus", [1, 2, 4, 8])
+def test_gb10_delivery_profile_admits_1_2_4_8_sparks(monkeypatch, num_gpus):
+    config = MiniMaxH3PipelineConfig()
+    server_args = _quality_server_args()
+    server_args.num_gpus = num_gpus
+    server_args.sp_degree = num_gpus
+    server_args.ulysses_degree = num_gpus
+    server_args.quantization = "fp8"
+    server_args.component_attention_backends = {
+        "transformer": "subblock_sparse_attn",
+        "video_vae": "torch_cudnn_sdpa",
+    }
+    server_args.attention_backend_config = {
+        "compute_mode": "sage_fp8",
+        "quantize_before_a2a": num_gpus > 1,
+    }
+
+    monkeypatch.setenv("SGLANG_H3_GB10_DELIVERY", "1")
+    with (
+        patch.object(current_platform, "is_cuda", return_value=True),
+        patch.object(current_platform, "get_device_name", return_value="NVIDIA GB10"),
+        patch.object(
+            current_platform,
+            "get_device_capability",
+            return_value=_Gb10Capability(),
+        ),
+    ):
+        config.validate_quality_deployment(server_args)
+        if num_gpus > 1:
+            server_args.attention_backend_config = {"compute_mode": "sage_fp8"}
+            with pytest.raises(ValueError, match="subblock_quantize_before_a2a"):
+                config.validate_quality_deployment(server_args)
+
+
+def test_gb10_delivery_profile_fails_closed_without_switch(monkeypatch):
+    config = MiniMaxH3PipelineConfig()
+    server_args = _quality_server_args()
+    server_args.num_gpus = 8
+    server_args.sp_degree = 8
+    server_args.ulysses_degree = 8
+    server_args.quantization = "fp8"
+    server_args.component_attention_backends = {
+        "transformer": "subblock_sparse_attn",
+        "video_vae": "torch_cudnn_sdpa",
+    }
+    server_args.attention_backend_config = {
+        "compute_mode": "sage_fp8",
+        "quantize_before_a2a": True,
+    }
+
+    monkeypatch.delenv("SGLANG_H3_GB10_DELIVERY", raising=False)
+    with (
+        patch.object(current_platform, "is_cuda", return_value=True),
+        patch.object(current_platform, "get_device_name", return_value="NVIDIA GB10"),
+        patch.object(
+            current_platform,
+            "get_device_capability",
+            return_value=_Gb10Capability(),
+        ),
+        pytest.raises(ValueError, match="device"),
+    ):
+        config.validate_quality_deployment(server_args)
+
+
     server_args.component_attention_backends = {"transformer": "cube_sparse_attn"}
     server_args.resolve_component_attention_backend = lambda *_names: (
         AttentionBackendEnum.CUBE_SPARSE_ATTN,

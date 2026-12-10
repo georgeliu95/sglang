@@ -448,9 +448,9 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
     backend = AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
 
     # Hopper uses SGLang's SM90 CuTe-DSL block-sparse kernel. SM100 uses
-    # FlashInfer's architecture-specific sm_100a kernel; SM120 uses FlashInfer's
-    # CuTe-DSL SM120 blk64 kernel. Other capabilities still fail closed.
-    supported_capabilities = {(9, 0), (10, 0), (12, 0)}
+    # FlashInfer's architecture-specific sm_100a kernel; SM120/SM121 use
+    # FlashInfer's CuTe-DSL SM120 blk64 kernel. Other capabilities fail closed.
+    supported_capabilities = {(9, 0), (10, 0), (12, 0), (12, 1)}
 
     @classmethod
     def resolve(cls, platform) -> str:
@@ -462,7 +462,7 @@ class _SubBlockSparseAttentionBackendResolver(_CudaAttentionBackendResolver):
             found = capability.as_version_str() if capability else "unknown"
             raise ValueError(
                 "SubBlock sparse attention needs compute capability 9.0, 10.0, "
-                f"or 12.0; this device reports {found}."
+                f"12.0, or 12.1; this device reports {found}."
             )
         try:
             from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (  # noqa: F401

@@ -239,6 +239,12 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         actual["component_attention_backends"] = dict(
             server_args.component_attention_backends or {}
         )
+        gb10_delivery_profile = (
+            os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+            and current_platform.is_cuda()
+            and capability_int == 121
+            and "GB10" in device_name.upper()
+        )
         expected = {
             "attention_backend": {None, "fa"},
             "backend": {"auto", "sglang"},
@@ -260,6 +266,27 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             "ulysses_degree": 4,
             "use_fsdp_inference": False,
         }
+        if gb10_delivery_profile:
+            attention_config = server_args.attention_backend_config or {}
+            actual["subblock_compute_mode"] = str(
+                attention_config.get("compute_mode", "bf16")
+            )
+            expected.update(
+                num_gpus={1, 2, 4, 8},
+                sp_degree=server_args.num_gpus,
+                ulysses_degree=server_args.num_gpus,
+                quantization="fp8",
+                component_attention_backends={
+                    "transformer": "subblock_sparse_attn",
+                    "video_vae": "torch_cudnn_sdpa",
+                },
+                subblock_compute_mode="sage_fp8",
+            )
+            if server_args.num_gpus in (2, 4, 8):
+                actual["subblock_quantize_before_a2a"] = bool(
+                    attention_config.get("quantize_before_a2a", False)
+                )
+                expected["subblock_quantize_before_a2a"] = True
         mismatches = {
             name: {"expected": wanted, "actual": actual[name]}
             for name, wanted in expected.items()
@@ -273,7 +300,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             not current_platform.is_cuda()
             or "H200" not in device_name.upper()
             or capability_int != 90
-        ):
+        ) and not gb10_delivery_profile:
             mismatches["device"] = {
                 "expected": "NVIDIA H200 (compute capability 9.0)",
                 "actual": f"{device_name} (compute capability {capability_int})",
@@ -281,7 +308,8 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
         if mismatches:
             raise ValueError(
                 'MiniMax-H3 quality="high" is validated only for '
-                f"the strict 4xH200 fl2va deployment; mismatches: {mismatches}"
+                "the strict 4xH200 fl2va deployment, or the explicit "
+                f"1/2/4/8xGB10 delivery profile; mismatches: {mismatches}"
             )
 
     def validate_server_args(self, server_args) -> None:
@@ -336,7 +364,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 )
             if compute_mode == "sage_fp8":
                 capability = current_platform.get_device_capability()
-                if capability is None or capability.to_int() not in (90, 120):
+                if capability is None or capability.to_int() not in (90, 120, 121):
                     found = (
                         capability.as_version_str()
                         if capability is not None
@@ -344,8 +372,8 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                     )
                     raise ValueError(
                         "MiniMax-H3 SubBlock compute_mode='sage_fp8' currently "
-                        "requires SM90 or SM120 (compute capability 9.0 or 12.0); "
-                        f"found {found}."
+                        "requires SM90, SM120, or SM121 (compute capability 9.0, "
+                        f"12.0, or 12.1); found {found}."
                     )
                 if capability.to_int() == 90:
                     from sglang.kernels.ops.attention.subblock_sage_fp8_sm90 import (

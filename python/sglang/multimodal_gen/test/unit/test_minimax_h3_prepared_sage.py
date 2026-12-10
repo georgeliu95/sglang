@@ -558,3 +558,54 @@ def test_subblock_routing_budget_declines_before_shared_exchange(monkeypatch):
         )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    ("delivery", "capability", "world", "expected"),
+    [
+        ("1", (12, 1), 2, True),
+        ("1", (12, 1), 4, True),
+        ("1", (12, 1), 8, True),
+        ("1", (12, 1), 1, False),
+        ("0", (12, 1), 4, False),
+        ("1", (12, 0), 2, False),
+        ("1", (12, 0), 4, True),
+    ],
+)
+def test_gb10_delivery_gates_sm121_and_world_list(
+    monkeypatch, delivery, capability, world, expected
+):
+    from sglang.multimodal_gen.runtime.distributed import sage_ulysses_route as route
+
+    monkeypatch.setenv("SGLANG_H3_GB10_DELIVERY", delivery)
+    monkeypatch.delenv("SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", raising=False)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    monkeypatch.setattr(route, "get_ulysses_parallel_world_size", lambda: world)
+    monkeypatch.setattr(
+        route, "get_sp_group", lambda: SimpleNamespace(ulysses_group="group")
+    )
+    monkeypatch.setattr(route.dist, "get_world_size", lambda _group: world)
+
+    q = SimpleNamespace(
+        is_cuda=True,
+        requires_grad=False,
+        ndim=3,
+        shape=(64, 56, 128),
+        dtype=torch.bfloat16,
+        device=torch.device("cuda:0"),
+    )
+    total = 64 * world
+    with torch.no_grad():
+        decision = route.check_prepared_sage_route(
+            q,
+            q,
+            q,
+            cu_seqlens_host=(0, total - 8, total),
+            max_seqlen=total - 8,
+            ulysses_active=True,
+            ring_active=False,
+        )
+    assert decision.enabled is expected

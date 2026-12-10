@@ -181,17 +181,26 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
         self.assertIs(runner, _sm120_sparse_attention)
 
     def test_sm120_sage_dispatch_and_block_geometry(self):
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.get_device_capability", return_value=(12, 0)),
-        ):
-            self.assertEqual(_sage_key_block_size(), 64)
-            self.assertIs(
-                _get_subblock_sparse_attention_runner(
-                    torch.device("cuda:0"), "sage_fp8"
-                ),
-                _sm120_sage_fp8_sparse_attention,
-            )
+        for cap in ((12, 0), (12, 1)):
+            with (
+                self.subTest(capability=cap),
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.get_device_capability", return_value=cap),
+            ):
+                _get_subblock_sparse_attention_runner.cache_clear()
+                self.assertEqual(_sage_key_block_size(), 64)
+                self.assertIs(
+                    _get_subblock_sparse_attention_runner(
+                        torch.device("cuda:0"), "bf16"
+                    ),
+                    _sm120_sparse_attention,
+                )
+                self.assertIs(
+                    _get_subblock_sparse_attention_runner(
+                        torch.device("cuda:0"), "sage_fp8"
+                    ),
+                    _sm120_sage_fp8_sparse_attention,
+                )
 
     def test_sm120_sage_preserves_partial_blocks_and_variable_counts(self):
         for packed in (False, True):
@@ -334,7 +343,7 @@ class TestSubBlockSparseAttentionDispatch(CustomTestCase):
         with patch("torch.cuda.get_device_capability", return_value=(10, 3)):
             with self.assertRaisesRegex(
                 RuntimeError,
-                "supports compute capability 9.0, 10.0, or 12.0;.*10.3 device",
+                "supports compute capability 9.0, 10.0, 12.0, or 12.1;.*10.3 device",
             ):
                 _get_subblock_sparse_attention_runner(device)
 
