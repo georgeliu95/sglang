@@ -366,3 +366,16 @@ def test_light_tile_budget_spends_the_tiles_handed_off():
         assert AutoencoderKL._decode_tile_owners(vae, 24, 8).count(0) == 1
     assert vae.light_tile_budget == -1
     assert AutoencoderKL._decode_tile_owners(vae, 24, 8) == klvae.tile_owners(24, 8)
+
+
+def test_window_group_minimizes_busiest_rank_tiles_per_window():
+    # Evenly divisible -> no grouping needed.
+    assert AutoencoderKL._window_group(16, 8) == 1
+    assert AutoencoderKL._window_group(12, 4) == 1
+    assert AutoencoderKL._window_group(12, 1) == 1
+    # 12 tiles / 8 ranks: G=1 -> 2.0/win, G=2 -> 3/2 = 1.5/win.
+    assert AutoencoderKL._window_group(12, 8) == 2
+    # 28 tiles / 8 ranks: G=1 -> 4.0/win, G=2 -> 7/2 = 3.5/win.
+    assert AutoencoderKL._window_group(28, 8) == 2
+    # 10 tiles / 8 ranks: G=1 -> 2.0, G=2 -> 1.5, G=3 -> 4/3=1.33, G=4 -> 5/4=1.25.
+    assert AutoencoderKL._window_group(10, 8) == 4

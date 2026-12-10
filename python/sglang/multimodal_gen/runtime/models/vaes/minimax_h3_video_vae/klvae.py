@@ -33,7 +33,7 @@ from sglang.multimodal_gen.runtime.distributed import (
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
-from .batching import decode_windows, forward_many
+from .batching import decode_window_groups, decode_windows, forward_many
 from .processor import (
     VAEProcessor,
     get_denormalize_transform,
@@ -59,6 +59,10 @@ _TEMPORAL_BLEND_FUSION = BitExactFusionGate(
 _TILE_ASSEMBLE_FUSION = BitExactFusionGate(
     "MiniMax-H3 VAE tile assembly", per_signature=True
 )
+
+# Largest number of temporal windows whose tiles one parallel decode round spreads
+# over the tile ranks (_window_group). Each window still runs its own forward.
+_WINDOW_GROUP_MAX = 4
 
 
 def _output_kernel_candidate(
@@ -184,6 +188,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
     light_tile_rank: int | None = None
     light_tile_budget: int = 0
     light_tile_keep: int = 1
+    _before_tile_gathers = None
 
     def setup_forward(self, **kwargs):
         self.clip_length = kwargs.get("clip_length", 17)
@@ -547,15 +552,57 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         return z
 
+    @staticmethod
+    def _window_group(num_tiles: int, world: int) -> int:
+        """Temporal windows whose tiles tiled_decode_windows spreads as one task list.
+
+        Picks the smallest G in 1.._WINDOW_GROUP_MAX minimizing ceil(G * num_tiles / world) / G;
+        returns 1 when tiles already divide evenly across ranks.
+        """
+        if world <= 1:
+            return 1
+        best, best_tiles = 1, -(-num_tiles // world)
+        for group in range(2, _WINDOW_GROUP_MAX + 1):
+            tiles = -(-group * num_tiles // world)
+            if tiles * best < best_tiles * group:
+                best, best_tiles = group, tiles
+        return best
+
+    def _decode_tiles_and_world(self, z):
+        """(num_tiles, tile-parallel world) for a parallel tiled decode of latent z."""
+        height, width = z.shape[-2] * self.vae_ratio, z.shape[-1] * self.vae_ratio
+        num_tiles = len(self.split_tiles(height, True)[0]) * len(
+            self.split_tiles(width, True)[0]
+        )
+        if not (self.decoder_tiling and self.parallel_tiling):
+            return num_tiles, 1
+        _, world = get_tile_parallel_state()
+        return num_tiles, (world if world <= num_tiles else 1)
+
+    def _decode_window_group(self, z) -> int:
+        """Window group size for temporal decode of latent z (1 = one window per round)."""
+        num_tiles, world = self._decode_tiles_and_world(z)
+        if world <= 1 or self._batch_caps()[1] != 1:
+            return 1
+        return self._window_group(num_tiles, world)
+
     def tiled_decode(self, z):
+        return self.tiled_decode_windows([z])[0]
+
+    def tiled_decode_windows(self, zs):
+        """Tiled decode of one or more temporal windows of one canvas.
+
+        All windows' tiles form one task list dealt across the tile ranks so a
+        window remainder spreads over the group instead of stalling every window.
+        """
         if self.parallel_tiling:  # Fast online decoding for large videos
             tile_rank, tile_world_size = get_tile_parallel_state()
         else:
             tile_rank, tile_world_size = 0, 1
 
         height, width = (
-            z.shape[-2] * self.vae_ratio,
-            z.shape[-1] * self.vae_ratio,
+            zs[0].shape[-2] * self.vae_ratio,
+            zs[0].shape[-1] * self.vae_ratio,
         )
         y_idx, y_len, y_overlap = self.split_tiles(height, True)
         x_idx, x_len, x_overlap = self.split_tiles(width, True)
@@ -567,44 +614,63 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             # tiling so no decode rank is assigned an empty task list.
             tile_rank, tile_world_size = 0, 1
 
-        z_tiles = []
-        for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
-            i_pos, i_len = (
-                i_pos // self.vae_ratio,
-                i_len // self.vae_ratio,
-            )
-            for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len)):
-                j_pos, j_len = (j_pos // self.vae_ratio, j_len // self.vae_ratio)
-                tile = z[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
-                z_tiles.append(tile)
+        window_tiles = []
+        for z in zs:
+            z_tiles = []
+            for i_pos, i_len in zip(y_idx, y_len):
+                i_pos, i_len = (
+                    i_pos // self.vae_ratio,
+                    i_len // self.vae_ratio,
+                )
+                for j_pos, j_len in zip(x_idx, x_len):
+                    j_pos, j_len = (j_pos // self.vae_ratio, j_len // self.vae_ratio)
+                    z_tiles.append(z[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len])
+            window_tiles.append(z_tiles)
 
-        owners = self._decode_tile_owners(num_tiles, tile_world_size)
+        owners = self._decode_tile_owners(len(zs) * num_tiles, tile_world_size)
         tile_batch, _ = self._batch_caps()
         if self.training and self.decoder.mask_enabled:
             tile_batch = 1
-        decoded_tasks = self._run_tile_tasks(
-            z_tiles,
-            self._local_tile_indices(owners, tile_rank),
-            self.decode,
-            tile_batch=tile_batch,
-        )
 
-        if tile_world_size > 1:
-            all_decoded = self._all_gather_tiled_results(
-                decoded_tasks,
-                owners,
-                functools.partial(self._decoded_tile_like, z_tiles[0]),
+        # Enqueue every local tile in the group before the first gather so the
+        # GPU stays busy across windows and host-side prep runs behind it.
+        decoded_windows = []
+        for w, z_tiles in enumerate(window_tiles):
+            window_owners = owners[w * num_tiles : (w + 1) * num_tiles]
+            decoded_windows.append(
+                self._run_tile_tasks(
+                    z_tiles,
+                    self._local_tile_indices(window_owners, tile_rank),
+                    self.decode,
+                    tile_batch=tile_batch,
+                )
             )
-        else:
-            all_decoded = decoded_tasks
 
-        rows = [[None for _ in range(j_max)] for _ in range(i_max)]
-        for idx, decoded in enumerate(all_decoded):
-            i, j = idx // j_max, idx % j_max
-            rows[i][j] = decoded.to(z.device)
+        if self._before_tile_gathers is not None:
+            self._before_tile_gathers()
 
-        dec = self._assemble_tiles(rows, y_overlap, x_overlap)
-        return dec
+        outputs = []
+        for w, (z, z_tiles, decoded_tasks) in enumerate(
+            zip(zs, window_tiles, decoded_windows)
+        ):
+            window_owners = owners[w * num_tiles : (w + 1) * num_tiles]
+            if tile_world_size > 1:
+                all_decoded = self._all_gather_tiled_results(
+                    decoded_tasks,
+                    window_owners,
+                    functools.partial(self._decoded_tile_like, z_tiles[0]),
+                )
+            else:
+                all_decoded = decoded_tasks
+
+            rows = [[None for _ in range(j_max)] for _ in range(i_max)]
+            for idx, decoded in enumerate(all_decoded):
+                i, j = idx // j_max, idx % j_max
+                rows[i][j] = decoded.to(z.device)
+            del decoded_tasks, all_decoded
+
+            outputs.append(self._assemble_tiles(rows, y_overlap, x_overlap))
+        return outputs
 
     def enable_tiling(self) -> None:
         """Turn on tiled decode for subsequent decodes.
@@ -768,6 +834,11 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
     def _iter_decoded_windows(self, z, head, tail, count):
         _, window_batch = self._batch_caps()
+        group = self._decode_window_group(z) if count > 1 else 1
+        if group > 1:
+            return decode_window_groups(
+                self, z, head=head, tail=tail, count=count, group=group
+            )
         return decode_windows(
             self, z, head=head, tail=tail, count=count, window_limit=window_batch
         )
@@ -834,9 +905,32 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         logical_frames = 0
         dropped_frames = 0
         decoded_count = 0
+        early = None
+
+        def allocate_early():
+            # Allocate the output video once the first window group's tiles are
+            # enqueued (while the host is ahead of the GPU), instead of paying
+            # the mapping stall on the first write behind a host-gated gather.
+            nonlocal early
+            self._before_tile_gathers = None
+            if dec is not None or early is not None:
+                return
+            early = torch.empty(
+                (
+                    z.shape[0],
+                    3,
+                    output_frames,
+                    z.shape[-2] * self.vae_ratio,
+                    z.shape[-1] * self.vae_ratio,
+                ),
+                dtype=self.dtype,
+                device=z.device,
+            )
+
+        self._before_tile_gathers = allocate_early
 
         def write_part(part, overlap=None):
-            nonlocal dec, write_pos, logical_frames, dropped_frames
+            nonlocal dec, early, write_pos, logical_frames, dropped_frames
             part_frames = int(part.shape[2])
             if part_frames <= 0:
                 return
@@ -844,7 +938,16 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             if dec is None:
                 out_shape = list(part.shape)
                 out_shape[2] = output_frames
-                dec = torch.empty(out_shape, dtype=part.dtype, device=part.device)
+                if (
+                    early is not None
+                    and list(early.shape) == out_shape
+                    and early.dtype == part.dtype
+                    and early.device == part.device
+                ):
+                    dec = early
+                else:
+                    dec = torch.empty(out_shape, dtype=part.dtype, device=part.device)
+                early = None
 
             remaining = int(dec.shape[2]) - write_pos
             copy_frames = min(part_frames, max(0, remaining))
@@ -857,44 +960,51 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                     on_frames(dec[:, :, write_pos - copy_frames : write_pos])
             dropped_frames += part_frames - copy_frames
 
-        for i, clip_dec in self._iter_decoded_windows(z, z_head, z_tail, num_chunks):
-            decoded_count += 1
-            if clip_dec.device != z.device:
-                clip_dec = clip_dec.to(z.device)
+        try:
+            for i, clip_dec in self._iter_decoded_windows(
+                z, z_head, z_tail, num_chunks
+            ):
+                decoded_count += 1
+                if clip_dec.device != z.device:
+                    clip_dec = clip_dec.to(z.device)
 
-            dec_tail = None
-            if i == 0 and z_head is not None:
-                write_part(
-                    clip_dec[:, :, self.vae_ratio_t - 1 : self.vae_ratio_t, :, :]
-                )
-                clip_dec = clip_dec[:, :, self.vae_ratio_t :, :, :]
+                dec_tail = None
+                if i == 0 and z_head is not None:
+                    write_part(
+                        clip_dec[:, :, self.vae_ratio_t - 1 : self.vae_ratio_t, :, :]
+                    )
+                    clip_dec = clip_dec[:, :, self.vae_ratio_t :, :, :]
 
-            if i == num_chunks - 1 and z_tail is not None:
-                dec_tail = clip_dec[:, :, -1:, :, :]
-                clip_dec = clip_dec[:, :, : -self.vae_ratio_t, :, :]
+                if i == num_chunks - 1 and z_tail is not None:
+                    dec_tail = clip_dec[:, :, -1:, :, :]
+                    clip_dec = clip_dec[:, :, : -self.vae_ratio_t, :, :]
 
-            for j in range(split_count):
-                f_start_idx = j * chunk_dec
-                f_end_idx = min(f_start_idx + chunk_dec, clip_dec.shape[2])
-                clip_dec_chunk = clip_dec[:, :, f_start_idx:f_end_idx, :, :]
-                clip_dec_chunk = clip_dec_chunk[:, :, self.frame_pre_padding :, :, :]
+                for j in range(split_count):
+                    f_start_idx = j * chunk_dec
+                    f_end_idx = min(f_start_idx + chunk_dec, clip_dec.shape[2])
+                    clip_dec_chunk = clip_dec[:, :, f_start_idx:f_end_idx, :, :]
+                    clip_dec_chunk = clip_dec_chunk[
+                        :, :, self.frame_pre_padding :, :, :
+                    ]
 
-                if j == 0:
-                    write_part(clip_dec_chunk, dec_overlap)
-                    dec_overlap = None
-                else:
-                    # Break the view's reference to the full decoded clip so earlier
-                    # temporal chunks can be released before the final output exists.
-                    dec_overlap = clip_dec_chunk.contiguous()
+                    if j == 0:
+                        write_part(clip_dec_chunk, dec_overlap)
+                        dec_overlap = None
+                    else:
+                        # Break the view's reference to the full decoded clip so earlier
+                        # temporal chunks can be released before the final output exists.
+                        dec_overlap = clip_dec_chunk.contiguous()
 
-            if i == num_chunks - 1:
-                if dec_overlap is not None:
-                    write_part(dec_overlap)
-                    dec_overlap = None
-                if dec_tail is not None:
-                    write_part(dec_tail)
+                if i == num_chunks - 1:
+                    if dec_overlap is not None:
+                        write_part(dec_overlap)
+                        dec_overlap = None
+                    if dec_tail is not None:
+                        write_part(dec_tail)
 
-            del clip_dec
+                del clip_dec
+        finally:
+            self._before_tile_gathers = None
 
         if dec is None:
             raise RuntimeError("decode_temporal streaming produced no output tensor")

@@ -47,12 +47,8 @@ def forward_many(values, *, forward: Callable, capacity: int, collector=None):
     return outputs
 
 
-def decode_windows(
-    vae, z, *, head, tail, count: int, window_limit: int
-) -> Iterator[tuple[int, torch.Tensor]]:
-    """Only equal-shaped adjacent windows share a forward; time stays an axis."""
-    if window_limit < 0:
-        raise ValueError("Window batch limit cannot be negative")
+def window_values(vae, z, *, head, tail, count: int) -> list[torch.Tensor]:
+    """The latent of each temporal decode window, in order; head/tail join the first/last."""
     windows = []
     for index in range(count):
         start = index * vae.tokens_chunk_size
@@ -62,6 +58,31 @@ def decode_windows(
         if index == count - 1 and tail is not None:
             value = torch.cat([value, tail], dim=2)
         windows.append(value)
+    return windows
+
+
+def decode_window_groups(
+    vae, z, *, head, tail, count: int, group: int
+) -> Iterator[tuple[int, torch.Tensor]]:
+    """Decode `group` windows per round so their tiles spread across ranks as one task list."""
+    if group < 1:
+        raise ValueError("Window group size must be positive")
+    windows = window_values(vae, z, head=head, tail=tail, count=count)
+    for start in range(0, len(windows), group):
+        decoded = vae.tiled_decode_windows(windows[start : start + group])
+        for offset, result in enumerate(decoded):
+            yield start + offset, result
+        # Release the previous group's outputs before decoding the next group.
+        del decoded, result
+
+
+def decode_windows(
+    vae, z, *, head, tail, count: int, window_limit: int
+) -> Iterator[tuple[int, torch.Tensor]]:
+    """Only equal-shaped adjacent windows share a forward; time stays an axis."""
+    if window_limit < 0:
+        raise ValueError("Window batch limit cannot be negative")
+    windows = window_values(vae, z, head=head, tail=tail, count=count)
     limit = window_limit or max(1, len(windows))
     for start, stop in partitions(windows, capacity=limit * int(z.shape[0])):
         group = windows[start:stop]
