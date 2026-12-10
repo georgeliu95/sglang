@@ -3945,10 +3945,17 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 get_sp_group,
             )
 
-            video_width = video_logits.shape[-1]
-            logits = get_sp_group().all_gather(
-                torch.cat((video_logits, audio_logits), dim=-1), dim=0
+            from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+                nccl_free,
+                spark_all_gather,
             )
+
+            video_width = video_logits.shape[-1]
+            rows = torch.cat((video_logits, audio_logits), dim=-1)
+            if nccl_free():
+                logits = spark_all_gather(get_sp_group(), rows)
+            else:
+                logits = get_sp_group().all_gather(rows, dim=0)
             video_logits, audio_logits = logits.split(
                 (video_width, logits.shape[-1] - video_width), dim=-1
             )

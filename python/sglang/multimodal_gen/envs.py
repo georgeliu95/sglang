@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_MAPPED_WILLNEED: bool = False
     SGLANG_DIFFUSION_DISABLE_MAPPED_DIRECT_READ: bool = False
     SGLANG_DIFFUSION_DEBUG_HOST_MEMORY: bool = False
+    SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE: bool = False
+    SGLANG_DIFFUSION_EARLY_PINNED: bool = False
     SGLANG_DIFFUSION_DEBUG_LAYERWISE_TIMING: bool = False
     SGLANG_DIFFUSION_DISABLE_LORA_MERGE_CACHE: bool = False
     SGLANG_DIFFUSION_PLATFORM_OVERRIDE: str = ""
@@ -59,6 +61,8 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool = True
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int = 4
+    SGLANG_H3_NCCL_FREE: bool = False
+    SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None = None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
@@ -412,6 +416,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS": _lazy_int(
         "SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS", 4
     ),
+    # GB10 delivery without NCCL: every process group is Gloo, no PyNccl
+    # communicator is built, and H3's device collectives -- the Ulysses Sage
+    # statistics gather and QKV / output exchanges, the SP logits AllGather and
+    # the VAE decode tile AllGather -- go over spark_rdma (gl-kernel-lab/
+    # spark-rdma: SparkCommunicator / AllGather, set up on each group's Gloo
+    # group). The step-cache similarity scalars, the audio payload broadcast and
+    # the AdaLN tier agreement go over Gloo. Any other device-group collective of
+    # a CUDA tensor raises. spark_rdma is checked at startup on every rank; a
+    # failure stops the server (no fallback). Needs a 2-, 4- or 8-rank world.
+    "SGLANG_H3_NCCL_FREE": _lazy_bool("SGLANG_H3_NCCL_FREE"),
+    # First TCP port of the spark_rdma communicators; each takes its span from
+    # here on, in creation order (identical on every rank).
+    "SGLANG_H3_SPARK_COLLECTIVES_PORT": _lazy_int(
+        "SGLANG_H3_SPARK_COLLECTIVES_PORT", 20901
+    ),
     # Fraction of denoising steps that run both CFG branches before reusing the
     # last conditional-minus-unconditional residual. Keep 1.0 to disable.
     "SGLANG_DIFFUSION_CFG_GATE_STEP": _lazy_float(
@@ -473,6 +492,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_DEBUG_HOST_MEMORY": _lazy_bool(
         "SGLANG_DIFFUSION_DEBUG_HOST_MEMORY"
     ),
+    # Shared host/device pool: before the first request and after every
+    # request, advise the kernel to drop the page cache of the checkpoints of
+    # components resident on the device
+    # (their weights were copied at load; only a rebuilt AdaLN plan re-reads
+    # the DiT checkpoint). Layerwise-offloaded components, which stream from
+    # their checkpoint mapping every request, are never touched.
+    "SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE": _lazy_bool(
+        "SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE"
+    ),
+    # GB10 / shared host-device pool: at worker start, before the distributed environment and any model, drop this
+    # model's checkpoint page cache and reserve the long-lived pinned buffers (MiniMax-H3 AdaLN host tier), so their
+    # pinned pages land in clean memory instead of among page-cache pages, where kernel compaction keeps failing to
+    # migrate them and slows the whole GPU (memory_managers/early_pinned.py). SGLANG_DIFFUSION_EARLY_PINNED_NCCL=1
+    # also has NCCL connect every transport at communicator creation (off: that pinned 54 GiB per rank on 8 GB10).
+    "SGLANG_DIFFUSION_EARLY_PINNED": _lazy_bool("SGLANG_DIFFUSION_EARLY_PINNED"),
     # Debug: at the end of every layerwise stage, log where the courier and the
     # compute thread spent their time (populate, memcpy, H2D, waits).
     "SGLANG_DIFFUSION_DEBUG_LAYERWISE_TIMING": _lazy_bool(

@@ -139,6 +139,17 @@ def _usp_all_to_all_single(x: torch.Tensor, role: str | None = None) -> torch.Te
     else:
         output = _a2a_staging_buffer(role, x.shape, x.dtype, x.device)
 
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+        nccl_free,
+        spark_all_to_all,
+    )
+
+    if nccl_free():
+        # SGLANG_H3_NCCL_FREE: the Ulysses group is Gloo; the exchange goes over
+        # spark_rdma, stream-ordered like the NCCL collective it replaces.
+        spark_all_to_all(ulysses_pg, output, x)
+        return output.reshape(x_shape)
+
     # USP calls this collective many times per denoising step and waits
     # immediately, so avoid the extra wrapper overhead of functional collectives.
     handle = sp_group.ulysses_shm_handle
@@ -166,6 +177,13 @@ def _usp_all_gather(x: torch.Tensor) -> torch.Tensor:
         dtype=x.dtype,
         device=x.device,
     )
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+        nccl_free,
+        spark_all_gather_into,
+    )
+
+    if nccl_free():
+        return spark_all_gather_into(ulysses_pg, output, x)
     dist.all_gather_into_tensor(output, x, group=ulysses_pg)
     return output
 
@@ -177,6 +195,13 @@ def _usp_all_to_all_single_varlen(
 ) -> torch.Tensor:
     ulysses_pg = get_sp_group().ulysses_group
     assert ulysses_pg is not None, "Ulysses process group is not initialized."
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if nccl_free():
+        raise RuntimeError(
+            "SGLANG_H3_NCCL_FREE: a variable-split Ulysses all-to-all has no "
+            "spark_rdma path"
+        )
     x = x.flatten().contiguous()
     output = torch.empty(sum(output_split_sizes), dtype=x.dtype, device=x.device)
     dist.all_to_all_single(
@@ -851,9 +876,24 @@ def _usp_output_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
 
     s_local, h_global = s_global // world_size, h_local * world_size
 
-    x = x.permute(permute_order).contiguous()
-    x = _usp_all_to_all_single(x, role="usp_output")
-    x = x.reshape(world_size, s_local, b, h_local, d)
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+        nccl_free,
+        spark_output_exchange,
+    )
+
+    if nccl_free() and x.is_cuda and not torch.compiler.is_compiling():
+        # SGLANG_H3_NCCL_FREE: over the zero-copy mesh. The Sage attention
+        # writes its output straight into the mesh's send region
+        # (spark_output_buffer), so nothing is copied before the exchange; any
+        # other producer's output is laid out there by one copy. The head merge
+        # below reads the receive region (a streaming kernel).
+        x = spark_output_exchange(get_sp_group().ulysses_group, x, permute_order).view(
+            world_size, s_local, b, h_local, d
+        )
+    else:
+        x = x.permute(permute_order).contiguous()
+        x = _usp_all_to_all_single(x, role="usp_output")
+        x = x.reshape(world_size, s_local, b, h_local, d)
 
     # Reorder dims to place 'world_size' adjacent to 'h_local' to merge them into 'h_global'
     if head_dim == 1:

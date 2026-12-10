@@ -30,15 +30,26 @@ class _PreparedSageTransport:
         self._local_used = max(
             0, min(query.shape[0], used - dist.get_rank(group) * query.shape[0])
         )
+        from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+            SparkUlyssesCollectives,
+            nccl_free,
+        )
+
+        self._nccl_free = nccl_free()
         # 3 * Q bytes conservatively covers the complete combined lowp operand,
         # including the received payload and scales, not just one source shard.
-        # Keep both QKV exchange and output gather on the validated NCCL path.
+        # Under SGLANG_H3_NCCL_FREE, pass SparkUlyssesCollectives so FlashInfer's
+        # device collectives ride spark_rdma meshes instead of NCCL.
+        carrier = (
+            {"collectives": SparkUlyssesCollectives(group)} if self._nccl_free else {}
+        )
         self.comm = UlyssesCommunicator(
             group,
             max_bytes=3 * query.numel() * query.element_size(),
             dtype=query.dtype,
             device=query.device,
             backend="nccl",
+            **carrier,
         )
         self.workspace = None
         self.encoded = None
@@ -47,9 +58,10 @@ class _PreparedSageTransport:
             self.workspace = self.comm.prepare_qkv(
                 (1, *query.shape), quantization="sage2", used_sequence=used
             )
-            self.gathered = torch.empty(
-                (1, *query.shape), dtype=query.dtype, device=query.device
-            )
+            if not self._nccl_free:
+                self.gathered = torch.empty(
+                    (1, *query.shape), dtype=query.dtype, device=query.device
+                )
         except BaseException:
             self.close()
             raise
@@ -70,6 +82,10 @@ class _PreparedSageTransport:
         return self.encoded
 
     def gather(self, output):
+        if self._nccl_free:
+            from sglang.multimodal_gen.runtime.layers.usp import _usp_output_all_to_all
+
+            return _usp_output_all_to_all(output, head_dim=2)
         return self.comm.gather_heads(output, out=self.gathered)
 
     def close(self):
@@ -100,15 +116,18 @@ def _hardware_supported_by_all_ranks(group, device):
     from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
         is_gb10_delivery_capability,
     )
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
 
     gb10_delivery = os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
-    key = (group, device, gb10_delivery)
+    is_nccl_free = nccl_free()
+    key = (group, device, gb10_delivery, is_nccl_free)
     if key not in _HARDWARE_SUPPORT:
         capability = torch.cuda.get_device_capability(device)
         supported = torch.version.hip is None and (
             capability == (12, 0) or is_gb10_delivery_capability(capability)
         )
-        vote = torch.tensor([int(supported)], dtype=torch.int32, device=device)
+        vote_device = "cpu" if is_nccl_free else device
+        vote = torch.tensor([int(supported)], dtype=torch.int32, device=vote_device)
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
         _HARDWARE_SUPPORT[key] = bool(vote.item())
     return _HARDWARE_SUPPORT[key]

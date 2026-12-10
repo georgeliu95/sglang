@@ -88,7 +88,21 @@ class PreparedSubBlockSageAttention:
         used_sequence = operands.used_sequence
         global_sequence = operands.logical_sequence
         output_dtype = operands.input_dtype
-        out = torch.empty_like(q_int8, dtype=output_dtype)
+        from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+            nccl_free,
+            spark_output_buffer,
+        )
+
+        if q_int8.is_cuda and nccl_free():
+            from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+                get_sp_group,
+            )
+
+            out = spark_output_buffer(
+                get_sp_group().ulysses_group, tuple(q_int8.shape), output_dtype
+            )
+        else:
+            out = torch.empty_like(q_int8, dtype=output_dtype)
         fused = (
             q_int8.is_cuda
             and os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"

@@ -597,6 +597,9 @@ class TextEncoderLoader(OnlineQuantizationComponentLoader):
         model_config = get_diffusers_component_config(
             component_path=component_model_path
         )
+        # Match transformer/VAE loaders so resident-checkpoint cache drop on a
+        # shared host/device pool covers the text encoder's checkpoint too.
+        server_args.model_paths[component_name] = component_model_path
         encoder_config = self.build_model_config(
             component_model_path, model_config, server_args, component_name
         )

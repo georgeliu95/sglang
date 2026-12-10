@@ -30,7 +30,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     @property
     def pynccl_comm(self):
-        if self._pynccl_comm is None and self.world_size > 1:
+        from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+            nccl_free,
+        )
+
+        # SGLANG_H3_NCCL_FREE: no NCCL communicator at all (spark_collectives).
+        if self._pynccl_comm is None and self.world_size > 1 and not nccl_free():
             from sglang.multimodal_gen.runtime.distributed.device_communicators.pynccl import (
                 PyNcclCommunicator,
             )

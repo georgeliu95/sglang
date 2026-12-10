@@ -36,6 +36,14 @@ from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import DiffusionNvtx
 logger = init_logger(__name__)
 
 
+def _drop_resident_checkpoint_cache_enabled() -> bool:
+    """SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE; always on the NCCL-free
+    GB10 delivery (SGLANG_H3_NCCL_FREE), which needs its free memory clean."""
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    return bool(envs.SGLANG_DIFFUSION_DROP_RESIDENT_CHECKPOINT_CACHE) or nccl_free()
+
+
 @dataclass(slots=True)
 class ComponentUse:
     """One ordered stage access to a pipeline component."""
@@ -237,6 +245,15 @@ class ComponentResidencyManager:
             # before stage 0 remains part of the placement constraints.
             self._warmup_phase_key = "request:before-stage"
         self._validate_explicit_nonresident_components()
+        if (
+            _drop_resident_checkpoint_cache_enabled()
+            and not getattr(self, "_dropped_checkpoint_cache_after_load", False)
+            and current_platform.device_shares_host_memory()
+        ):
+            # The first request also starts on a pool full of the checkpoints just loaded onto the device; without
+            # this only requests after the first one (the drop at finish_request) get that memory back.
+            self._dropped_checkpoint_cache_after_load = True
+            self._drop_resident_checkpoint_cache()
 
     def _validate_explicit_nonresident_components(self) -> None:
         """Reject explicit offload selectors with no request-time use site.
@@ -668,6 +685,8 @@ class ComponentResidencyManager:
             # One pool: every byte the caching allocator keeps reserved between
             # requests is page cache the next request's streamed encoder cannot use.
             torch.get_device_module().empty_cache()
+            if _drop_resident_checkpoint_cache_enabled():
+                self._drop_resident_checkpoint_cache()
             if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
                 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
                     log_host_memory_breakdown,
@@ -679,6 +698,59 @@ class ComponentResidencyManager:
                     label=f"after request {self._debug_requests_seen}",
                 )
         self._prefetch_next_request()
+
+    def _drop_resident_checkpoint_cache(self) -> None:
+        """posix_fadvise(DONTNEED) over the checkpoint files of every component resident on the device.
+
+        On a shared host/device pool the clean page cache of a checkpoint whose weights already sit on the device is
+        memory no request reads, kept at the expense of free memory (and of the kernel's reclaim / compaction work
+        when the pool is full). A component that reads its checkpoint again only re-reads it. Layerwise-offloaded
+        components stream from their checkpoint mapping every request and are skipped.
+
+        The read-only checkpoint mappings (readonly_safetensors) live as long as the process, so the pages read through
+        them stay mapped and fadvise alone cannot drop them (on a GB10 H3 rank: all DiT shards and the video VAE, about
+        48 GiB). Those pages are first unmapped from this process (MADV_DONTNEED keeps the mapping valid: a later read
+        faults the page back in from the file). Checkpoints in subdirectories (video_vae/source/) count, and so do
+        components with only part of their parameters on the device (the pipeline-parallel text encoder's layer slice).
+        """
+        import glob
+        import os
+
+        import mmap
+
+        from sglang.multimodal_gen.runtime.loader import readonly_safetensors
+
+        mappings = readonly_safetensors._MAPPINGS
+        dropped = []
+        for name, module in self.pipeline.modules.items():
+            if not isinstance(module, nn.Module) or is_layerwise_offloaded_module(module):
+                continue
+            if not self._module_on_supported_device(module) and not self._module_on_cuda(module):
+                continue
+            path = self.server_args.model_paths.get(name)
+            if not path or not os.path.isdir(path):
+                continue
+            files = sorted(glob.glob(os.path.join(path, "**", "*.safetensors"), recursive=True))
+            for file in files:
+                mapped = mappings.get(os.path.realpath(file))
+                if mapped is not None:
+                    mapped.madvise(mmap.MADV_DONTNEED)
+                try:
+                    fd = os.open(file, os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+            if files:
+                dropped.append(f"{name} ({len(files)} files)")
+        if dropped and not getattr(self, "_logged_checkpoint_cache_drop", False):
+            self._logged_checkpoint_cache_drop = True
+            logger.info(
+                "dropping the page cache of resident checkpoints before the first request and after each request: %s",
+                ", ".join(dropped),
+            )
 
     def _prefetch_next_request(self) -> None:
         """H2D / restore uses that set prefetch_after_request."""
