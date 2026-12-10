@@ -8,6 +8,9 @@ from dataclasses import replace
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    minimax_h3_adaln_options,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
 )
@@ -329,12 +332,28 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 f"{self.pipeline_name} generates audio; its DiT checkpoint cannot "
                 "be audio-free (audio_enabled: false in transformer/config.json)"
             )
+        timestep_stage = MiniMaxH3TimestepPreparationStage(
+            sigma_shift_scales=sigma_shift_scales,
+            dmd_denoising_steps=(
+                release_metadata.dmd_denoising_steps
+                if release_metadata is not None
+                else None
+            ),
+            pdd_heads=getattr(self, "pdd_heads", None),
+            raw_sigmas=(
+                release_metadata.raw_sigmas if release_metadata is not None else None
+            ),
+        )
         if self.is_video_pipeline:
             # Video only: image releases skip the generic image_path load/resize;
             # Qwen and the VAE apply their own reference preprocessing.
             self.add_stage(InputValidationStage())
         if release_metadata is not None:
-            self.add_stage(MiniMaxH3PartitionAdmissionStage(release_metadata))
+            self.add_stage(
+                MiniMaxH3PartitionAdmissionStage(
+                    release_metadata, transformer=self.get_module("transformer")
+                )
+            )
         text_encoder = self.get_module("text_encoder")
         visual = getattr(getattr(text_encoder, "model", None), "visual", None)
         if not self.is_video_pipeline and visual is not None:
@@ -344,6 +363,18 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             # the native Qwen-Image path. Video releases keep the table their
             # consistency references were generated with.
             visual.rotary_pos_emb.recompute_on_device_change = True
+        if minimax_h3_adaln_options().direct:
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.adaln_prefetch import (
+                MiniMaxH3AdalnPrefetchStage,
+            )
+
+            # Before text encoding, so the AdaLN build overlaps it.
+            self.add_stage(
+                MiniMaxH3AdalnPrefetchStage(
+                    transformer=self.get_module("transformer"),
+                    timestep_stage=timestep_stage,
+                )
+            )
         self.add_stage(
             MiniMaxH3TextEncodingStage(
                 text_encoder=self.get_module("text_encoder"),
@@ -365,22 +396,7 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 )
             )
         self.add_stage(MiniMaxH3LatentPreparationStage())
-        self.add_stage(
-            MiniMaxH3TimestepPreparationStage(
-                sigma_shift_scales=sigma_shift_scales,
-                dmd_denoising_steps=(
-                    release_metadata.dmd_denoising_steps
-                    if release_metadata is not None
-                    else None
-                ),
-                pdd_heads=getattr(self, "pdd_heads", None),
-                raw_sigmas=(
-                    release_metadata.raw_sigmas
-                    if release_metadata is not None
-                    else None
-                ),
-            )
-        )
+        self.add_stage(timestep_stage)
         self.add_stage(
             MiniMaxH3DenoisingStage(
                 transformer=self.get_module("transformer"),

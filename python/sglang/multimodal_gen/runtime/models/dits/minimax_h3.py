@@ -62,6 +62,7 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT,
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTConfig,
+    minimax_h3_adaln_options,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
@@ -72,6 +73,7 @@ from sglang.multimodal_gen.runtime.cache.spectrum import (
     target_audio_video_span,
 )
 from sglang.multimodal_gen.runtime.distributed import (
+    get_local_torch_device,
     get_tp_world_size,
     tensor_model_parallel_all_gather,
 )
@@ -140,12 +142,12 @@ from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
     MiniMaxH3AdalnCache,
+    MiniMaxH3AdalnEntryCache,
+    adaln_sidecar_format,
+    native_adaln_weight_files,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     _plan_key as _adaln_plan_key,
-)
-from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
-    native_adaln_weight_files,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
@@ -2590,6 +2592,33 @@ def _reject_adaln_lora(names: list[str]) -> None:
     )
 
 
+def _h3_checkpoint_is_quantized(quant_config: QuantizationConfig | None) -> bool:
+    """AdaLN rebuild needs source checkpoint rows, before online conversion."""
+    if quant_config is None:
+        return False
+    flags = {
+        "fp8": "is_checkpoint_fp8_serialized",
+        "mxfp8": "is_checkpoint_fp8_serialized",
+        "mxfp4": "is_checkpoint_mxfp4_serialized",
+        "mxfp4_npu": "is_checkpoint_mxfp4_npu_serialized",
+    }
+    for sub in quant_sub_configs(quant_config):
+        flag = flags.get(sub.get_name())
+        if flag is None or bool(getattr(sub, flag, True)):
+            return True
+    return False
+
+
+def _adaln_table_device(weights_device: torch.device) -> torch.device:
+    """Where the AdaLN table lives: the compute device, not where the DiT weights sit at load.
+
+    With CPU or layerwise offload the DiT is loaded on the CPU and moved to the
+    accelerator per request; the table is not part of that move and is used
+    on this rank's device (CUDA or MPS alike).
+    """
+    if weights_device.type != "cpu":
+        return weights_device
+    return get_local_torch_device()
 class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin):
     _aliases = (
         "MiniMaxH3Transformer3DModel",
@@ -2672,7 +2701,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         return projected
 
     def prepare_adaln_plans(
-        self, step_timesteps: list[torch.Tensor]
+        self,
+        step_timesteps: list[torch.Tensor],
+        step_combos: list[frozenset[int]] | None = None,
+        exportable: bool = True,
     ) -> torch.Tensor | None:
         """Fill the AdaLN cache for this request before denoising starts.
 
@@ -2682,6 +2714,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         rebuild path needs the model's own timestep embedding so a filled plan
         is bit-identical to what resident adaln_proj weights would have
         produced.
+
+        ``step_combos`` lists, per step, the combined indices (timestep slot
+        x 3 + token type) the request's tokens address over the whole
+        sequence; the entry layout keeps exactly those. None means all.
         """
         cache = self.adaln_cache
         if cache is None:
@@ -2690,17 +2726,59 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
         if cache.weight_files is not None:
-
-            def embed(timesteps: torch.Tensor) -> torch.Tensor:
-                out = nn.functional.silu(self.time_embedder(timesteps))
-                # 'match' replicates forward's bf16 cast bit-exactly; 'fp32'
-                # keeps the embedding in fp32 for the one-time projection.
-                if cache.precision == "match":
-                    out = out.to(_BF16_DTYPE)
-                return out
-
-            cache.build(step_timesteps, embed=embed, keys=keys)
+            cache.build(
+                step_timesteps,
+                embed=self._adaln_embed,
+                keys=keys,
+                step_combos=step_combos,
+                exportable=exportable,
+            )
+        elif isinstance(cache, MiniMaxH3AdalnEntryCache):
+            cache.ensure_entries(step_timesteps, step_combos=step_combos, keys=keys)
         return cache.resolve_slots(step_timesteps, keys=keys)
+
+    @property
+    def adaln_cache(self) -> MiniMaxH3AdalnCache | None:
+        """The precomputed AdaLN table, or None (adaln_proj stays resident)."""
+        holder = self.__dict__.get("_adaln_cache_holder")
+        return holder[0] if holder else None
+
+    @property
+    def uses_adaln_step_combos(self) -> bool:
+        """Whether prepare_adaln_plans() needs step_combos: only the entry layout keeps a subset."""
+        return isinstance(self.adaln_cache, MiniMaxH3AdalnEntryCache)
+
+    def _adaln_embed(self, timesteps: torch.Tensor) -> torch.Tensor:
+        out = nn.functional.silu(self.time_embedder(timesteps))
+        # 'match' replicates forward's bf16 cast bit-exactly; 'fp32' keeps the
+        # embedding in fp32 for the one-time projection.
+        if self.adaln_cache.precision == "match":
+            out = out.to(_BF16_DTYPE)
+        return out
+
+    def prefetch_adaln_plans(
+        self,
+        step_timesteps: list[torch.Tensor],
+        step_combos: list[frozenset[int]] | None = None,
+    ) -> bool:
+        """Start the online AdaLN build for a request's plans in the background.
+
+        prepare_adaln_plans() later joins it; plans or entries it did not
+        cover (or a dropped prefetch) are built there as before. Returns True
+        when a background build started.
+        """
+        cache = self.adaln_cache
+        if cache is None or cache.weight_files is None:
+            return False
+        embedder = next(self.time_embedder.parameters(), None)
+        if embedder is None or embedder.device != cache.plan_lengths.device:
+            # The DiT is not on the compute device yet (CPU offload moves it per
+            # request): the build runs at denoise start instead.
+            return False
+        keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
+        return cache.start_build(
+            step_timesteps, embed=self._adaln_embed, keys=keys, step_combos=step_combos
+        )
 
     def validate_lora_layers(self, layer_names: list[str]) -> None:
         if self._adaln_precomputed:
@@ -2718,11 +2796,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             return
         if cache.weight_files is None:
             raise ValueError(
-                "MiniMax H3 was started with a prebuilt AdaLN sidecar "
+                "MiniMax H3 is serving a prebuilt AdaLN sidecar "
                 "(--minimax-h3-adaln-cache-path), which is built offline from "
                 "the startup checkpoint and cannot be regenerated online; "
-                "rebuild the sidecar against the new weights and restart, or "
-                "serve with --minimax-h3-adaln-online"
+                "export a sidecar from the new weights and restart, or serve "
+                "with --minimax-h3-adaln-online and no sidecar"
             )
         if weights_path is None:
             raise ValueError(
@@ -2912,6 +2990,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         adaln_cache_path: str | None = None,
         adaln_cache_model_variant: str | None = None,
         adaln_weight_files: list[str] | None = None,
+        adaln_source_files: list[str] | None = None,
         adaln_plan_width: int = MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
         adaln_max_plans: int = 64,
         adaln_host_cache_bytes: int = 0,
@@ -2920,20 +2999,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         super().__init__(config=config, hf_config=hf_config)
         arch = self.config
         if (
-            (adaln_cache_path is not None or adaln_weight_files is not None)
-            and quant_config is not None
-            and not (
-                adaln_cache_path is None
-                and all(
-                    config.get_name() in ("fp8", "mxfp8")
-                    and not getattr(config, "is_checkpoint_fp8_serialized", True)
-                    for config in quant_sub_configs(quant_config)
-                )
-            )
-        ):
+            adaln_cache_path is not None or adaln_weight_files is not None
+        ) and _h3_checkpoint_is_quantized(quant_config):
             raise ValueError(
-                "MiniMax H3 AdaLN cache requires unquantized weights or online "
-                "FP8 with AdaLN rebuilt from native checkpoint weights"
+                "MiniMax H3 AdaLN cache requires unquantized checkpoint rows; "
+                "online quantization after loading is supported"
             )
         if arch.adaln_curve_grid is not None and (
             adaln_cache_path is not None or adaln_weight_files is not None
@@ -3068,19 +3138,43 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         self.dwd_pixel_refiner = None
         if arch.dwd_head_config is not None:
             self._init_dwd_head(arch)
-        self.adaln_cache = (
-            MiniMaxH3AdalnCache(
+        # Entry layout: a format-3 sidecar, or SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=direct-entry
+        # for the online build. Either keeps only the (timestep, token type)
+        # pairs requests use; the plan slab keeps all of them. A readable
+        # sidecar decides; an unreadable one is left to load(), which falls
+        # back to the online build (or explains how to export one).
+        sidecar_format = None
+        if adaln_cache_path is not None:
+            try:
+                sidecar_format = adaln_sidecar_format(adaln_cache_path)
+            except Exception:  # load() reports it on every rank, then falls back
+                sidecar_format = None
+        if sidecar_format is not None:
+            use_entries = sidecar_format == "3"
+        else:
+            try:
+                entry = minimax_h3_adaln_options().entry
+            except ValueError:  # load() refuses it on every rank alike
+                entry = False
+            use_entries = adaln_weight_files is not None and entry
+        cache_class = MiniMaxH3AdalnEntryCache if use_entries else MiniMaxH3AdalnCache
+        # Kept out of the module tree: the table is derived data that lives on the
+        # compute device whatever the DiT's own placement (CPU offload, layerwise
+        # offload, FSDP) does with the DiT's parameters and buffers.
+        self._adaln_cache_holder = (
+            cache_class(
                 arch,
                 path=adaln_cache_path,
                 model_variant=adaln_cache_model_variant,
                 weight_files=adaln_weight_files,
+                source_files=adaln_source_files,
                 max_plans=adaln_max_plans,
                 max_plan_width=adaln_plan_width,
                 host_cache_bytes=adaln_host_cache_bytes,
                 precision=adaln_precision,
             )
             if self._adaln_precomputed
-            else None
+            else None,
         )
         # Component overrides disappear when the loader context exits. Preserve
         # only that selection; process-wide overrides are resolved at first use.
@@ -3303,7 +3397,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 f"rope.inv_freq must stay fp32 after load, got {rope_inv_freq.dtype}."
             )
         if self.adaln_cache is not None:
-            self.adaln_cache.load(self.video_patch_proj.weight.device)
+            cache = self.adaln_cache.load(
+                _adaln_table_device(self.video_patch_proj.weight.device)
+            )
+            if cache is not self.adaln_cache:
+                # Startup agreed on the other layout for the online fallback.
+                self._adaln_cache_holder = (cache,)
+                for block in self.blocks:
+                    block._adaln_cache_ref = (cache,)
 
     def _time_embedding(self, timesteps: torch.Tensor) -> torch.Tensor:
         if self.adaln_t_table is None:
@@ -3849,6 +3950,15 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 # lookup remains for callers that drive forward() directly.
                 adaln_cache_plan_index = kwargs.get("adaln_cache_slot")
                 if adaln_cache_plan_index is None:
+                    if isinstance(self.adaln_cache, MiniMaxH3AdalnEntryCache):
+                        # Found by timesteps alone, a plan may lack the (timestep,
+                        # token type) pairs this call's rows use: they would read
+                        # the zero row.
+                        raise ValueError(
+                            "MiniMax H3 AdaLN entry layout: forward() needs the "
+                            "adaln_cache_slot that prepare_adaln_plans() returns (the "
+                            "layout keeps only the pairs a prepared request uses)"
+                        )
                     adaln_cache_plan_index = self.adaln_cache.lookup(
                         unique_timesteps.view(-1).to(device)
                     )

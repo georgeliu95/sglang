@@ -59,6 +59,17 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB: float | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB: int = 64
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT: int = 20461
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB: int = 8
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB: int = 128
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH: str | None = None
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY: bool = True
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool = True
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int = 4
     SGLANG_H3_NCCL_FREE: bool = False
@@ -406,6 +417,88 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # adaln_proj weights; keep off until an e2e trajectory gate clears it.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32": _lazy_bool(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32"
+    ),
+    # --minimax-h3-adaln-host-cache-gb for harnesses that pass only environment
+    # variables (e.g. DiffusionLab); an explicitly set argument wins. The tier
+    # is pinned host memory allocated at load, read only when a plan set was
+    # evicted from the GPU slab (never with a single schedule).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB": _lazy_optional_float(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB"
+    ),
+    # Comma-separated step counts of the schedules a deployment serves (e.g.
+    # "50"). Sizes the online AdaLN cache from them instead of fixed numbers:
+    # GPU slab plans = the longest schedule, host tier = 0 for a single
+    # schedule (the slab never evicts it). Explicit settings still win.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS"
+    ),
+    # How the online AdaLN table is built (resolved, with SHARE, by
+    # minimax_h3_adaln_options(): defaults and the checks of the pair):
+    # checkpoint: the original build, adaln_proj read through the page cache,
+    #   one GEMM per plan, the table per plan.
+    # direct: adaln_proj read with O_DIRECT into two pinned staging buffers of
+    #   STAGING_MIB each and copied H2D on a copy stream, layers double-buffered
+    #   so the next read overlaps the current projections; same-width plans
+    #   projected in one GEMM where cuBLAS gives the per-plan bits (checked on
+    #   every build); plain text-to-video-audio requests start the build when
+    #   they arrive. No page cache is left behind. The table per plan.
+    # direct-entry: direct, with the table per (plan, timestep, token type)
+    #   entry: only the pairs a request's tokens use stay on the device (t2va: 3
+    #   of 6 per plan). An export run writes a format-3 sidecar.
+    # Default checkpoint; direct-entry under SGLANG_H3_GB10_DELIVERY=1.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE"
+    ),
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_STAGING_MIB", 64
+    ),
+    # Whether ranks share the direct online build: ranks 1..N-1 read and
+    # project the layers round-robin, rank 0 reads nothing (with single-copy
+    # text encoding it is the rank reading the text encoder from its drive),
+    # and every layer is broadcast from the rank that built it.
+    # off: every rank builds alone. rdma: spark_rdma SparkCommunicator (RoCE,
+    #   binomial tree; 2, 4 or 8 ranks), connected at load and closed after
+    #   each build's exchange. gloo: the build's own Gloo group (on Spark the
+    #   10 GbE management NIC unless GLOO_SOCKET_IFNAME says otherwise).
+    #   auto: rdma when every rank can use it, else gloo.
+    # Default off; auto under SGLANG_H3_GB10_DELIVERY=1. Needs a direct mode;
+    # not used with data or tensor parallelism (the startup summary says why).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE"
+    ),
+    # First TCP port of the RDMA communicator's connections; a group of N ranks
+    # uses ports below PORT + 2 * (N - 1).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_PORT", 20461
+    ),
+    # Bytes per RDMA broadcast. While connected, each rank pins 2 x (N - 1) x
+    # CHUNK_MIB of registered host staging (8 ranks, 8 MiB: 112 MiB).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_CHUNK_MIB", 8
+    ),
+    # With spark_rdma (SHARE=rdma, or auto where every rank has it), a build whose
+    # exchange is smaller than this goes over Gloo: below it, connecting the
+    # communicator costs more than Gloo's slower copy. 0: always spark_rdma.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_RDMA_MIN_MIB", 128
+    ),
+    # Offline export run ("early exit"): the first online build's AdaLN table
+    # is written by rank 0 as a sidecar for --minimax-h3-adaln-cache-path
+    # (never overwrites), then the request fails on every rank with
+    # MiniMaxH3AdalnExportFinished before denoising. Not for a serving
+    # deployment.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT"
+    ),
+    # --minimax-h3-adaln-cache-path for harnesses that pass only environment
+    # variables. The sidecar comes first; the online build is its fallback when
+    # it cannot be loaded at startup (the warning says how to export one).
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH": _lazy_str(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH"
+    ),
+    # Check a sidecar's sha256.<tensor> metadata while streaming it in.
+    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY": _lazy_bool(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_VERIFY", "true"
     ),
     # MiniMax-H3 image: quantize and LANCZOS-resize the decoded canvas on the
     # GPU (byte-identical to Pillow, verified once per geometry at first use,

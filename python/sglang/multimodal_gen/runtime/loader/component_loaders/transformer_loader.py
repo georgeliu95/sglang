@@ -1,5 +1,6 @@
 import copy
 import logging
+import os
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from typing import Any
@@ -8,6 +9,9 @@ import torch
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.attention_roles import AttentionRole
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    minimax_h3_adaln_gpu_plans,
+)
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
@@ -383,6 +387,39 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             dit_config.arch_config.checkpoint_uses_diffusers_layout = (
                 cls_name != model_cls.__name__
             )
+            # Before anything below depends on them (refusals, skipped adaln_proj
+            # weights): AdaLN settings that differ between nodes are refused on
+            # every rank, and settings that agree fail alike if they are invalid.
+            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+                agree_adaln_configuration,
+            )
+
+            variant = component_server_args.model_variant
+            agree_adaln_configuration(
+                {
+                    "--minimax-h3-adaln-online": bool(
+                        component_server_args.minimax_h3_adaln_online
+                    ),
+                    "--minimax-h3-adaln-cache-path set": (
+                        component_server_args.minimax_h3_adaln_cache_path is not None
+                    ),
+                    "--lora-path set": bool(
+                        getattr(component_server_args, "lora_path", None)
+                    ),
+                    "--model-variant": str(variant).strip().lower()
+                    if variant
+                    else None,
+                    "FSDP for the DiT": bool(
+                        server_args.should_use_fsdp_for_component(component_name)
+                    ),
+                    **{
+                        name: value
+                        for name, value in os.environ.items()
+                        if name.startswith("SGLANG_DIFFUSION_MINIMAX_H3_ADALN_")
+                        or name == "SGLANG_H3_GB10_DELIVERY"
+                    },
+                }
+            )
 
         checkpoint_quant_config = None
         if is_minimax_h3:
@@ -496,25 +533,52 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             init_params["adaln_cache_model_variant"] = (
                 component_server_args.model_variant
             )
+            if not dit_config.arch_config.checkpoint_uses_diffusers_layout:
+                # What the sidecar is checked against, with or without the
+                # online fallback below (FSDP serves it without one).
+                init_params["adaln_source_files"] = safetensors_list
             checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
-        if component_server_args.minimax_h3_adaln_online:
-            if not is_minimax_h3:
-                raise ValueError(
-                    "--minimax-h3-adaln-online is only supported by MiniMax H3"
-                )
+        online = component_server_args.minimax_h3_adaln_online
+        if online and not is_minimax_h3:
+            raise ValueError(
+                "--minimax-h3-adaln-online is only supported by MiniMax H3"
+            )
+        if (
+            online
+            and adaln_cache_path is None
+            and dit_config.arch_config.checkpoint_uses_diffusers_layout
+        ):
+            # The rebuild reads native tensor names straight from the
+            # shards; on a Diffusers-layout checkpoint it would KeyError
+            # on the first request instead of failing here.
+            raise ValueError(
+                "--minimax-h3-adaln-online requires the native-layout "
+                "MiniMax H3 checkpoint (FL2VA/transformer or "
+                "Ref2VA/transformer), not the Diffusers-layout one"
+            )
+        # The online build calls the DiT's time embedder outside the DiT's
+        # forward, which FSDP inference does not allow (its parameters stay
+        # sharded there): a sidecar is then served without an online fallback.
+        fsdp = use_fsdp  # this component's FSDP decision (offload keeps it unsharded)
+        if online and fsdp:
+            raise ValueError(
+                "--minimax-h3-adaln-online is not supported with FSDP inference: the "
+                "online AdaLN build runs the DiT's time embedder outside its forward; "
+                "serve a prebuilt sidecar (--minimax-h3-adaln-cache-path), or without FSDP"
+            )
+        # The online build is the sidecar's fallback: with a sidecar path it is
+        # prepared too (on a native-layout checkpoint) and used only when the
+        # sidecar cannot be loaded at startup.
+        if (
+            (online or adaln_cache_path is not None)
+            and not dit_config.arch_config.checkpoint_uses_diffusers_layout
+            and not fsdp
+        ):
             if adaln_cache_path is not None:
-                raise ValueError(
-                    "--minimax-h3-adaln-online and --minimax-h3-adaln-cache-path "
-                    "are mutually exclusive"
-                )
-            if dit_config.arch_config.checkpoint_uses_diffusers_layout:
-                # The rebuild reads native tensor names straight from the
-                # shards; on a Diffusers-layout checkpoint it would KeyError
-                # on the first request instead of failing here.
-                raise ValueError(
-                    "--minimax-h3-adaln-online requires the native-layout "
-                    "MiniMax H3 checkpoint (FL2VA/transformer or "
-                    "Ref2VA/transformer), not the Diffusers-layout one"
+                logger.info(
+                    "MiniMax H3 AdaLN: sidecar %s first, the online build from the "
+                    "checkpoint as its fallback",
+                    adaln_cache_path,
                 )
             # Keep the weights off-device; the model rebuilds the AdaLN
             # outputs from the checkpoint for each request's timestep plan.
@@ -524,9 +588,30 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 if component_server_args.minimax_h3_adaln_plan_width is not None
                 else MINIMAX_H3_ADALN_MAX_PLAN_WIDTH
             )
-            init_params["adaln_max_plans"] = (
-                envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
+            # Recorded in an exported sidecar so it loads only for this variant.
+            if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT and getattr(
+                component_server_args, "lora_path", None
+            ):
+                raise ValueError(
+                    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT with --lora-path: the "
+                    "export would record the adapter's modulation (it changes the "
+                    "time embedder) as the checkpoint's; export without LoRA"
+                )
+            if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT and (
+                component_server_args.model_variant not in ("fl2va", "ref2va")
+            ):
+                raise ValueError(
+                    "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT writes a sidecar for "
+                    "--minimax-h3-adaln-cache-path, which serves --model-variant fl2va "
+                    f"or ref2va only (got {component_server_args.model_variant!r}); "
+                    "export with the variant the sidecar will serve"
+                )
+            init_params["adaln_cache_model_variant"] = (
+                component_server_args.model_variant
             )
+            max_plans = minimax_h3_adaln_gpu_plans()
+            logger.info("MiniMax H3 AdaLN GPU slab: %d plans", max_plans)
+            init_params["adaln_max_plans"] = max_plans
             init_params["adaln_host_cache_bytes"] = int(
                 (
                     component_server_args.minimax_h3_adaln_host_cache_gb
@@ -535,10 +620,12 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 )
                 * 1e9
             )
+            checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
+        if online or adaln_cache_path is not None:
+            # A sidecar is checked against it too, with or without the fallback.
             init_params["adaln_precision"] = (
                 "fp32" if envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32 else "match"
             )
-            checkpoint_key_filter = _minimax_h3_adaln_cache_key_filter
 
         runtime_quant_config = init_params["quant_config"]
         if runtime_quant_config is not None:

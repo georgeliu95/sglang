@@ -1010,6 +1010,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                         )
 
                 video_rows, audio_rows = minimax_h3_denoise_loop(
+                    # Neither a warmup nor a compile prewarm is the request an
+                    # export run writes out.
+                    adaln_export=not (
+                        batch.is_warmup or batch.extra.get("server_internal_prewarm")
+                    ),
                     model=model,
                     model_forward=partial(
                         self._forward_dit,

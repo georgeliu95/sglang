@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 from dataclasses import dataclass, field
+from enum import Enum
 
 from sglang.multimodal_gen.configs.models.dits.base import DiTArchConfig, DiTConfig
 from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
@@ -8,6 +10,135 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
 
 MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT = 64
 MINIMAX_H3_ADALN_MODALITY_NUM = 3
+
+
+class MiniMaxH3AdalnOnline(str, Enum):
+    """SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE: how the online AdaLN table is built."""
+
+    CHECKPOINT = "checkpoint"
+    DIRECT = "direct"
+    DIRECT_ENTRY = "direct-entry"
+
+
+class MiniMaxH3AdalnShare(str, Enum):
+    """SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE: whether and how ranks share the direct build."""
+
+    OFF = "off"
+    AUTO = "auto"
+    RDMA = "rdma"
+    GLOO = "gloo"
+
+
+@dataclass(frozen=True)
+class MiniMaxH3AdalnOptions:
+    online: MiniMaxH3AdalnOnline
+    share: MiniMaxH3AdalnShare
+
+    @property
+    def direct(self) -> bool:
+        """O_DIRECT reads, layer pipeline, batched GEMM and request-start prefetch."""
+        return self.online is not MiniMaxH3AdalnOnline.CHECKPOINT
+
+    @property
+    def entry(self) -> bool:
+        return self.online is MiniMaxH3AdalnOnline.DIRECT_ENTRY
+
+
+def _adaln_choice(name: str, kind: type[Enum], default: Enum) -> Enum:
+    from sglang.multimodal_gen import envs
+
+    raw = getattr(envs, name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return kind(raw.strip().lower())
+    except ValueError:
+        choices = ", ".join(member.value for member in kind)
+        raise ValueError(f"{name}={raw!r}: expected one of {choices}") from None
+
+
+def minimax_h3_adaln_options() -> MiniMaxH3AdalnOptions:
+    """The online AdaLN build options, from their two environment variables.
+
+    Unset, they are checkpoint / off, or direct-entry / auto under the GB10
+    delivery profile (SGLANG_H3_GB10_DELIVERY=1), where the online build is
+    the fallback behind a prebuilt sidecar. An explicit value always wins; a
+    pair that cannot work together is an error rather than one silently
+    overriding the other.
+    """
+    delivery = os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
+    online = _adaln_choice(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE",
+        MiniMaxH3AdalnOnline,
+        MiniMaxH3AdalnOnline.DIRECT_ENTRY
+        if delivery
+        else MiniMaxH3AdalnOnline.CHECKPOINT,
+    )
+    share = _adaln_choice(
+        "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE",
+        MiniMaxH3AdalnShare,
+        MiniMaxH3AdalnShare.AUTO
+        if delivery and online is not MiniMaxH3AdalnOnline.CHECKPOINT
+        else MiniMaxH3AdalnShare.OFF,
+    )
+    if (
+        online is MiniMaxH3AdalnOnline.CHECKPOINT
+        and share is not MiniMaxH3AdalnShare.OFF
+    ):
+        raise ValueError(
+            f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SHARE={share.value} shares the direct "
+            "online AdaLN build, but SGLANG_DIFFUSION_MINIMAX_H3_ADALN_ONLINE=checkpoint "
+            "selects the original one; set ONLINE=direct or direct-entry, or SHARE=off"
+        )
+    return MiniMaxH3AdalnOptions(online, share)
+
+
+def minimax_h3_adaln_schedule_steps(spec: str | None) -> list[int]:
+    """Step counts from SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS ("50" or "50,30")."""
+    if not spec:
+        return []
+    try:
+        steps = [
+            int(part) for part in spec.replace(";", ",").split(",") if part.strip()
+        ]
+    except ValueError:
+        steps = [0]
+    if any(step <= 0 for step in steps):
+        raise ValueError(
+            f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS={spec!r}: expected "
+            'positive step counts separated by commas, such as "50" or "50,30"'
+        )
+    return steps
+
+
+def minimax_h3_adaln_gpu_plans() -> int:
+    """Plans the online AdaLN GPU table holds: what request admission and the loader both use.
+
+    SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS when set; else one plan per
+    step of the longest SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS
+    schedule; else the GPU_PLANS default.
+    """
+    from sglang.multimodal_gen import envs
+
+    if "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS" not in os.environ:
+        steps = minimax_h3_adaln_schedule_steps(
+            envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS
+        )
+        if steps:
+            return max(steps)
+    try:
+        return envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
+    except ValueError as exc:
+        raise ValueError(
+            f"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: {exc}"
+        ) from None
+
+
+def minimax_h3_adaln_page_bytes(num_layers: int, hidden_size: int) -> int:
+    """Bytes of one (plan, timestep) AdaLN entry: every block's params plus the final layer's, bf16."""
+    return (
+        num_layers * 6 * MINIMAX_H3_ADALN_MODALITY_NUM * hidden_size + 2 * hidden_size
+    ) * 2
 
 
 @dataclass

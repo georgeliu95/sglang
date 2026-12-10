@@ -374,7 +374,7 @@ def test_cube_metadata_is_updated_per_step():
         )
 
     minimax_h3_denoise_loop(
-        model=SimpleNamespace(prepare_adaln_plans=lambda _: None),
+        model=SimpleNamespace(prepare_adaln_plans=lambda *_: None),
         model_forward=model_forward,
         positive=branch,
         initial_video_rows=torch.zeros(branch.img_pos.numel(), 96),
@@ -404,7 +404,7 @@ def test_frozen_fa_metadata_preserves_step_context(precision, use_model_forward)
     seen = []
 
     class Model:
-        def prepare_adaln_plans(self, _):
+        def prepare_adaln_plans(self, *_args, **_kwargs):
             return None
 
         def __call__(self, **_kwargs):
@@ -442,6 +442,41 @@ def test_frozen_fa_metadata_preserves_step_context(precision, use_model_forward)
     assert [step for step, _ in seen] == [0, 1]
     assert all(actual is metadata for _, actual in seen)
     assert metadata == AscendFAMetadataBuilder().build(attention_backend_config=config)
+
+
+@pytest.mark.parametrize("entry_layout", [False, True])
+def test_step_combos_are_computed_only_for_the_entry_layout(entry_layout):
+    branch = _branch("t2va")
+    passed = []
+
+    def prepare(timesteps, step_combos, exportable=True):
+        passed.append(step_combos)
+
+    def model_forward(_model, _kwargs, step):
+        return (
+            torch.zeros(int(branch.update_mask.sum()), 96),
+            torch.zeros(branch.audio_pos.numel(), 32),
+        )
+
+    minimax_h3_denoise_loop(
+        model=SimpleNamespace(
+            prepare_adaln_plans=prepare, uses_adaln_step_combos=entry_layout
+        ),
+        model_forward=model_forward,
+        positive=branch,
+        initial_video_rows=torch.zeros(branch.img_pos.numel(), 96),
+        initial_audio_rows=torch.zeros(branch.audio_pos.numel(), 32),
+        keyframe_cond_rows=None,
+        sigmas_video=[1.0, 0.5, 0.0],
+        sigmas_audio=[1.0, 0.5, 0.0],
+        device=torch.device("cpu"),
+    )
+
+    assert len(passed) == 1
+    if entry_layout:
+        assert len(passed[0]) == 2 and all(isinstance(c, frozenset) for c in passed[0])
+    else:
+        assert passed[0] is None
 
 
 def test_native_dit_forward_publishes_cube_metadata_in_forward_context():

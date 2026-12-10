@@ -83,6 +83,24 @@ def _request(steps):
     return Req(sampling_params=sampling, extra=sampling.build_request_extra())
 
 
+def test_admission_limits_steps_only_while_an_online_adaln_table_serves(admission):
+    def stage(cache):
+        return MiniMaxH3PartitionAdmissionStage(
+            admission.metadata, transformer=SimpleNamespace(adaln_cache=cache)
+        )
+
+    server_args = SimpleNamespace(minimax_h3_adaln_online=True)
+    online = SimpleNamespace(max_plans=8, weight_files=["model.safetensors"])
+    with pytest.raises(ValueError, match="online slab holds 8"):
+        stage(online).forward(_request(10), server_args)
+    # A sidecar that loaded dropped the online build: its own coverage decides.
+    sidecar = SimpleNamespace(max_plans=8, weight_files=None)
+    request = _request(10)
+    assert stage(sidecar).forward(request, server_args) is request
+    request = _request(10)
+    assert stage(None).forward(request, server_args) is request  # no AdaLN table
+
+
 @pytest.mark.parametrize("steps", [1, 2, 10, 50])
 def test_admission_schedule_loop_and_workload_agree(admission, steps):
     request = _request(steps)
@@ -113,7 +131,7 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     calls = []
     plans = []
 
-    def prepare_plans(timesteps):
+    def prepare_plans(timesteps, step_combos=None, exportable=True):
         plans.extend(timesteps)
         return None
 

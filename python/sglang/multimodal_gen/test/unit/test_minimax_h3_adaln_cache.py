@@ -560,7 +560,9 @@ def _cache_mode_model(cache: MiniMaxH3AdalnCache | None):
     model = MiniMaxH3DiTModel.__new__(MiniMaxH3DiTModel)
     torch.nn.Module.__init__(model)
     model._adaln_precomputed = True
-    model.adaln_cache = cache
+    model._adaln_cache_holder = (
+        cache,
+    )  # as __init__ holds it, outside the module tree
     return model
 
 
@@ -654,3 +656,15 @@ def test_weights_updater_rejects_tensor_update_in_online_cache_mode(tmp_path):
     assert not ok
     assert "update_weights_from_disk" in message
     assert torch.equal(model.probe, torch.zeros(2))
+
+
+def test_the_adaln_table_lives_on_the_compute_device():
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import _adaln_table_device
+
+    if torch.cuda.is_available():
+        assert (
+            _adaln_table_device(torch.device("cpu")).type == "cuda"
+        )  # CPU-offloaded DiT
+        assert _adaln_table_device(torch.device("cuda", 0)) == torch.device("cuda", 0)
+    else:
+        assert _adaln_table_device(torch.device("cpu")) == torch.device("cpu")

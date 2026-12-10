@@ -741,16 +741,88 @@ class ServerArgs(DisaggServerArgsMixin):
         validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
+        cache_path = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_CACHE_PATH
+        if cache_path and not self.is_arg_explicitly_set("minimax_h3_adaln_cache_path"):
+            self.minimax_h3_adaln_cache_path = cache_path
+        override = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_HOST_CACHE_GB
+        if override is not None and not self.is_arg_explicitly_set(
+            "minimax_h3_adaln_host_cache_gb"
+        ):
+            self.minimax_h3_adaln_host_cache_gb = override
+        elif override is None and not self.is_arg_explicitly_set(
+            "minimax_h3_adaln_host_cache_gb"
+        ):
+            self._size_minimax_h3_adaln_host_tier()
+        from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+            minimax_h3_adaln_options,
+        )
+
+        try:
+            entry = minimax_h3_adaln_options().entry
+        except ValueError:  # refused at load, on every rank alike
+            entry = False
+        if entry and self.minimax_h3_adaln_host_cache_gb:
+            # The entry layout keeps its table on the device only; a host tier
+            # budget would be pinned (early pinning reserves it) and never used.
+            logger.info(
+                "MiniMax H3 AdaLN: the entry layout (ONLINE=direct-entry) has no host "
+                "tier; --minimax-h3-adaln-host-cache-gb %.2f is not used",
+                self.minimax_h3_adaln_host_cache_gb,
+            )
+            self.minimax_h3_adaln_host_cache_gb = 0.0
         # Warn, not raise: config-file and from_kwargs construction mark every
         # provided key as explicit, so a shared base config pinning the
         # default (or 0) must not fail non-online launches.
-        if self.minimax_h3_adaln_online:
-            return
+        if self.minimax_h3_adaln_online or self.minimax_h3_adaln_cache_path:
+            return  # a sidecar has the online build as its fallback
         if self.is_arg_explicitly_set("minimax_h3_adaln_host_cache_gb"):
             logger.warning(
                 "--minimax-h3-adaln-host-cache-gb only takes effect with "
-                "--minimax-h3-adaln-online; ignoring it"
+                "--minimax-h3-adaln-online or a sidecar's online fallback; ignoring it"
             )
+
+    def _size_minimax_h3_adaln_host_tier(self) -> None:
+        """Size the AdaLN host tier from the declared schedules, if any.
+
+        One schedule always fits the GPU slab and is never evicted, so its
+        tier would only be written and never read: 0. Several schedules need
+        room for each one's plan set (steps x plan width pages, an upper bound).
+        """
+        from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+            minimax_h3_adaln_page_bytes,
+            minimax_h3_adaln_schedule_steps,
+        )
+
+        try:
+            steps = minimax_h3_adaln_schedule_steps(
+                envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS
+            )
+        except ValueError as exc:
+            # Refused at DiT load, on every rank alike; a node exiting here would
+            # leave the others waiting for it.
+            logger.warning("MiniMax H3 AdaLN host tier not sized: %s", exc)
+            return
+        if not steps:
+            return
+        if len(steps) == 1:
+            size_gb = 0.0
+        else:
+            arch = getattr(
+                getattr(getattr(self, "pipeline_config", None), "dit_config", None),
+                "arch_config",
+                None,
+            )
+            page = minimax_h3_adaln_page_bytes(
+                int(getattr(arch, "num_layers", 50)),
+                int(getattr(arch, "hidden_size", 5376)),
+            )
+            size_gb = sum(steps) * self.minimax_h3_adaln_plan_width * page / 1e9
+        logger.info(
+            "MiniMax H3 AdaLN host tier sized from schedule steps %s: %.2f GB",
+            steps,
+            size_gb,
+        )
+        self.minimax_h3_adaln_host_cache_gb = size_gb
 
     def _validate_scheduler_rpc_timeout(self) -> None:
         timeout = self.scheduler_rpc_timeout
@@ -2426,9 +2498,13 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.minimax_h3_adaln_cache_path,
             help=(
-                "Path to a precomputed MiniMax H3 AdaLN cache. This only "
-                "supports the matching unquantized H3 checkpoint and rejects "
-                "requests whose timestep embeddings are not present in the cache."
+                "Path to a precomputed MiniMax H3 AdaLN cache (sidecar), exported "
+                "with SGLANG_DIFFUSION_MINIMAX_H3_ADALN_EXPORT from the matching "
+                "unquantized H3 checkpoint. It rejects requests whose timestep "
+                "plans it does not hold. The online build is its fallback: if the "
+                "sidecar is missing, does not match or fails its checksums at "
+                "startup, the server warns and builds the table online instead "
+                "(native-layout checkpoints)."
             ),
         )
         parser.add_argument(

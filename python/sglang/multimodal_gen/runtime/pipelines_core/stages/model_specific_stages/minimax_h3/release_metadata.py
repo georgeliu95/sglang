@@ -8,7 +8,9 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+    minimax_h3_adaln_gpu_plans,
+)
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import QUALITY_LEVELS
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -280,9 +282,27 @@ class MiniMaxH3ReleaseMetadata:
 
 
 class MiniMaxH3PartitionAdmissionStage(PipelineStage):
-    def __init__(self, metadata: MiniMaxH3ReleaseMetadata) -> None:
+    def __init__(self, metadata: MiniMaxH3ReleaseMetadata, transformer=None) -> None:
         super().__init__()
         self.metadata = metadata
+        # The loaded DiT, whose AdaLN cache says whether an online table (and
+        # its plan limit) is in use; None checks the server arguments instead.
+        self.transformer = transformer
+
+    def _online_adaln_plans(self, server_args: ServerArgs) -> int | None:
+        """Plans the online AdaLN table holds, or None when no online build can run."""
+        cache = getattr(self.transformer, "adaln_cache", None)
+        if cache is not None:
+            # After load: a sidecar that loaded drops the online build.
+            return cache.max_plans if cache.weight_files is not None else None
+        if self.transformer is not None:
+            return None  # no AdaLN table at all
+        online_possible = (
+            server_args.minimax_h3_adaln_online
+            # its fallback
+            or getattr(server_args, "minimax_h3_adaln_cache_path", None) is not None
+        )
+        return minimax_h3_adaln_gpu_plans() if online_possible else None
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         task = None if batch.sampling_params is None else batch.sampling_params.task
@@ -297,18 +317,16 @@ class MiniMaxH3PartitionAdmissionStage(PipelineStage):
         min_steps = MiniMaxH3SamplingParams.min_num_inference_steps
         if batch.num_inference_steps < min_steps:
             raise ValueError(f"MiniMax H3 requires num_inference_steps >= {min_steps}")
-        gpu_plans = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
-        if (
-            server_args.minimax_h3_adaln_online
-            and batch.num_inference_steps > gpu_plans
-        ):
+        gpu_plans = self._online_adaln_plans(server_args)
+        if gpu_plans is not None and batch.num_inference_steps > gpu_plans:
             # Fail here, before the encode stages spend GPU time on a request
             # whose AdaLN rebuild is guaranteed to overflow the slab.
             raise ValueError(
                 f"num_inference_steps={batch.num_inference_steps} needs up to "
                 f"{batch.num_inference_steps} AdaLN plans but the online "
                 f"slab holds {gpu_plans}; raise "
-                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS"
+                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS (or the longest step "
+                "count in SGLANG_DIFFUSION_MINIMAX_H3_ADALN_SCHEDULE_STEPS)"
             )
         quality = getattr(batch.sampling_params, "quality", "lossless")
         if quality not in QUALITY_LEVELS:
