@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     SGLANG_H3_NCCL_FREE: bool = False
     SGLANG_H3_SPARK_COLLECTIVES_PORT: int = 20901
     SGLANG_H3_TEXT_ENCODER_PP: bool = False
+    SGLANG_H3_VAE_TILE_FP16: str | None = None
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None = None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
@@ -533,6 +534,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sees the unsplit forward's inputs, so the output is unchanged. Needs the
     # text encoder resident (no layerwise/CPU offload).
     "SGLANG_H3_TEXT_ENCODER_PP": _lazy_bool("SGLANG_H3_TEXT_ENCODER_PP"),
+    # MiniMax H3 video VAE tiled decode: keep and gather the decoded tiles as
+    # fp16 (each rounded once after the decoder's fp32 output projection) and
+    # blend them in fp32 after the gather. Half the tile memory and AllGather
+    # traffic. Default on under SGLANG_H3_GB10_DELIVERY=1, off otherwise;
+    # 1/0 overrides.
+    "SGLANG_H3_VAE_TILE_FP16": _lazy_str("SGLANG_H3_VAE_TILE_FP16"),
     # Fraction of denoising steps that run both CFG branches before reusing the
     # last conditional-minus-unconditional residual. Keep 1.0 to disable.
     "SGLANG_DIFFUSION_CFG_GATE_STEP": _lazy_float(

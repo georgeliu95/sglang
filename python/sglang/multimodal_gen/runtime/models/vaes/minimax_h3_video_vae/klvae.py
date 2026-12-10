@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import List, Union
 
 import numpy as np
@@ -80,6 +81,24 @@ def get_tile_parallel_state():
     if not dist.is_initialized() or not model_parallel_is_initialized():
         return 0, 1
     return get_decode_parallel_rank(), get_decode_parallel_world_size()
+
+
+def tiles_fp16() -> bool:
+    """SGLANG_H3_VAE_TILE_FP16: decoded tiles kept and gathered as fp16, blended in fp32.
+
+    Unset: on under the GB10 delivery profile (SGLANG_H3_GB10_DELIVERY=1), off
+    otherwise. Applies whatever the tile world size, so one rank and many give
+    the same frames.
+    """
+    raw = envs.SGLANG_H3_VAE_TILE_FP16
+    if raw is None or not raw.strip():
+        return os.getenv("SGLANG_H3_GB10_DELIVERY") == "1"
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"SGLANG_H3_VAE_TILE_FP16={raw!r}: expected 1 or 0")
 
 
 def tile_owners(
@@ -400,7 +419,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         return output
 
-    def _decoded_tile_like(self, tile):
+    def _decoded_tile_like(self, tile, *, dtype: torch.dtype | None = None):
         """An empty decoded ``tile``, for a rank that decodes no tile of a tiled
         decode but still joins its all-gather; the first one of each latent
         tile shape decodes the tile to learn the output's."""
@@ -413,7 +432,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         if spec is None:
             decoded = self.decode(tile)
             spec = self._decoded_tile_specs[key] = (tuple(decoded.shape), decoded.dtype)
-        return tile.new_empty(spec[0], dtype=spec[1])
+        return tile.new_empty(spec[0], dtype=spec[1] if dtype is None else dtype)
 
     def _all_gather_tiled_results(self, tasks, owners, like=None):
         """Every tile's decode, gathered from its owner. ``like()`` gives an
@@ -634,17 +653,19 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         # Enqueue every local tile in the group before the first gather so the
         # GPU stays busy across windows and host-side prep runs behind it.
+        fp16_tiles = tiles_fp16()
         decoded_windows = []
         for w, z_tiles in enumerate(window_tiles):
             window_owners = owners[w * num_tiles : (w + 1) * num_tiles]
-            decoded_windows.append(
-                self._run_tile_tasks(
-                    z_tiles,
-                    self._local_tile_indices(window_owners, tile_rank),
-                    self.decode,
-                    tile_batch=tile_batch,
-                )
+            decoded_tasks = self._run_tile_tasks(
+                z_tiles,
+                self._local_tile_indices(window_owners, tile_rank),
+                self.decode,
+                tile_batch=tile_batch,
             )
+            if fp16_tiles:
+                decoded_tasks = [task.half() for task in decoded_tasks]
+            decoded_windows.append(decoded_tasks)
 
         if self._before_tile_gathers is not None:
             self._before_tile_gathers()
@@ -658,7 +679,11 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                 all_decoded = self._all_gather_tiled_results(
                     decoded_tasks,
                     window_owners,
-                    functools.partial(self._decoded_tile_like, z_tiles[0]),
+                    functools.partial(
+                        self._decoded_tile_like,
+                        z_tiles[0],
+                        dtype=torch.float16 if fp16_tiles else None,
+                    ),
                 )
             else:
                 all_decoded = decoded_tasks
@@ -666,7 +691,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             rows = [[None for _ in range(j_max)] for _ in range(i_max)]
             for idx, decoded in enumerate(all_decoded):
                 i, j = idx // j_max, idx % j_max
-                rows[i][j] = decoded.to(z.device)
+                tile = decoded.to(z.device)
+                rows[i][j] = tile.float() if fp16_tiles else tile
             del decoded_tasks, all_decoded
 
             outputs.append(self._assemble_tiles(rows, y_overlap, x_overlap))
@@ -923,7 +949,7 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
                     z.shape[-2] * self.vae_ratio,
                     z.shape[-1] * self.vae_ratio,
                 ),
-                dtype=self.dtype,
+                dtype=torch.float32 if tiles_fp16() else self.dtype,
                 device=z.device,
             )
 

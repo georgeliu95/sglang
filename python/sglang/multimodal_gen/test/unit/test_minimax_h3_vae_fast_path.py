@@ -379,3 +379,24 @@ def test_window_group_minimizes_busiest_rank_tiles_per_window():
     assert AutoencoderKL._window_group(28, 8) == 2
     # 10 tiles / 8 ranks: G=1 -> 2.0, G=2 -> 1.5, G=3 -> 4/3=1.33, G=4 -> 5/4=1.25.
     assert AutoencoderKL._window_group(10, 8) == 4
+
+
+def test_tiles_fp16_env_and_empty_rank_placeholder_dtype(monkeypatch):
+    monkeypatch.delenv("SGLANG_H3_VAE_TILE_FP16", raising=False)
+    monkeypatch.delenv("SGLANG_H3_GB10_DELIVERY", raising=False)
+    assert not klvae.tiles_fp16()
+    monkeypatch.setenv("SGLANG_H3_GB10_DELIVERY", "1")
+    assert klvae.tiles_fp16()
+    monkeypatch.setenv("SGLANG_H3_VAE_TILE_FP16", "0")
+    assert not klvae.tiles_fp16()
+    monkeypatch.setenv("SGLANG_H3_VAE_TILE_FP16", "1")
+    assert klvae.tiles_fp16()
+
+    vae = SimpleNamespace(
+        decode=lambda t: torch.zeros(t.shape[0], 3, 4 * t.shape[2], 16, 16),
+        _decoded_tile_specs={},
+    )
+    like = AutoencoderKL._decoded_tile_like(
+        vae, torch.zeros(1, 24, 7, 1, 1), dtype=torch.float16
+    )
+    assert like.shape == (1, 3, 28, 16, 16) and like.dtype == torch.float16
