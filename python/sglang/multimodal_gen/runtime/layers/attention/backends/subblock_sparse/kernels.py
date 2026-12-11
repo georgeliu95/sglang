@@ -122,6 +122,12 @@ def fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid):
     ``n_valid`` / ``m_valid`` are the counts of key / query sub-cells holding at
     least one real token; the rest pooled to zero and must not contribute.
     """
+    from .gb10_cute_routing import can_use_cute_score, cute_score
+
+    if can_use_cute_score(qp, kp, out, n_k=n_k, n_q=n_q):
+        return cute_score(
+            qp, kp, out, n_k=n_k, n_valid=n_valid, n_q=n_q, m_valid=m_valid
+        )
     L, M, D = qp.shape
     N = kp.shape[1]
     Mout, Nout = out.shape[1], out.shape[2]
@@ -288,6 +294,12 @@ def topk_iters(G, k):
 def fused_topk(scores2d, k):
     """scores2d: [rows, G] contiguous -> [rows, k] int32 column ids (unsorted)."""
     rows, G = scores2d.shape
+    iters = topk_iters(G, k)
+
+    from .gb10_cute_routing import can_use_cute_topk, cute_topk
+
+    if can_use_cute_topk(scores2d):
+        return cute_topk(scores2d, k, iters=iters)
     out = torch.empty(rows, k, dtype=torch.int32, device=scores2d.device)
     _topk_kernel[(rows,)](
         scores2d,
@@ -295,7 +307,44 @@ def fused_topk(scores2d, k):
         G,
         k,
         BLK=triton.next_power_of_2(G),
-        ITERS=topk_iters(G, k),
+        ITERS=iters,
         num_warps=4 if G >= 1024 else 2,  # short rows do not fill four warps
     )
     return out
+
+
+def fused_score_topk(qp, kp, topk, *, n_k, n_valid, n_q, m_valid, out=None):
+    """Single-kernel score + secant top-k: ``[L, Gq, topk]`` int32 block indices.
+
+    On SM12x (GB10) with ``D=128, n_k=n_q=4`` and ``Gk <= 1536``, runs the single
+    CuTeDSL kernel with an on-chip FP32 SMEM row cache (zero intermediate score
+    tensor allocation or DRAM traffic). Elsewhere falls back to ``fused_scores``
+    followed by ``fused_topk``.
+    """
+    L, M, _ = qp.shape
+    N = kp.shape[1]
+    gq = M // n_q
+    gk = N // n_k
+    iters = topk_iters(gk, topk)
+
+    from .gb10_cute_routing import can_use_cute_score_topk, cute_score_topk
+
+    if can_use_cute_score_topk(qp, kp, n_k=n_k, n_q=n_q, g_cols=gk):
+        return cute_score_topk(
+            qp,
+            kp,
+            topk,
+            n_k=n_k,
+            n_valid=n_valid,
+            n_q=n_q,
+            m_valid=m_valid,
+            iters=iters,
+            out=out,
+        )
+    scores = torch.empty((L, gq, gk), device=qp.device, dtype=torch.float32)
+    fused_scores(qp, kp, scores, n_k=n_k, n_valid=n_valid, n_q=n_q, m_valid=m_valid)
+    idx = fused_topk(scores.reshape(-1, gk), topk).view(L, gq, topk)
+    if out is not None:
+        out.copy_(idx)
+        return out
+    return idx
