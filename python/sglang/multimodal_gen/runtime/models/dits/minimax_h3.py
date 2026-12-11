@@ -504,6 +504,194 @@ def _accepts_mxfp8_input(linear: nn.Module) -> bool:
     )
 
 
+def _accepts_token_fp8_input(linear: nn.Module) -> bool:
+    return (
+        isinstance(linear, LinearBase)
+        and linear.quant_method is not None
+        and isinstance(linear.quant_method, LinearMethodBase)
+        and linear.quant_method.accepts_token_fp8_input(linear)
+    )
+
+
+def _modulate_rmsnorm_token_fp8(
+    x: torch.Tensor,
+    norm: nn.RMSNorm | RMSNorm,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    keep_bf16: bool,
+) -> tuple[torch.Tensor | None, tuple[torch.Tensor, torch.Tensor]] | None:
+    """_modulate_rmsnorm_scale_shift(fused=True) + dynamic per-token E4M3 quant in one kernel."""
+    from sglang.kernels.ops.quantization.token_fp8_fused import (
+        can_use_rmsnorm_indexed_scale_shift_fp8,
+        rmsnorm_indexed_scale_shift_fp8,
+    )
+
+    if (
+        current_platform.is_npu()
+        or x.dtype != _BF16_DTYPE
+        or norm.weight is None
+        or not can_use_rmsnorm_indexed_scale_shift_fp8(
+            x, norm.weight, shift, scale, indices
+        )
+    ):
+        return None
+    eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+    y, q, s = rmsnorm_indexed_scale_shift_fp8(
+        x, norm.weight, shift, scale, indices, eps, keep_bf16=keep_bf16
+    )
+    return y, (q, s)
+
+
+def _fc1_tensor_key(tensor: torch.Tensor) -> tuple[int, int]:
+    return tensor.data_ptr(), tensor._version
+
+
+def _fc1_rows_reordered(fc1: nn.Module) -> bool:
+    """fc1's weight and weight-scale rows are in swiglu_interleave_order and
+    unmodified since reordering (reloads / layerwise restores change ptr or version)."""
+    keys = getattr(fc1, "_sgl_swiglu_keys", None)
+    return keys is not None and keys == (
+        _fc1_tensor_key(fc1.weight),
+        _fc1_tensor_key(fc1.weight_scale),
+    )
+
+
+def _fc1_checkpoint_order(hidden: torch.Tensor) -> torch.Tensor:
+    """Undo swiglu_interleave_order on a plain fc1 output back to [gate | up]."""
+    from sglang.kernels.ops.gemm import gb10_cute_fp8 as g
+
+    rows = hidden.shape[0]
+    blocks = hidden.view(rows, -1, 2, g.SWIGLU_BLOCK)
+    return torch.cat(
+        [blocks[:, :, 0].reshape(rows, -1), blocks[:, :, 1].reshape(rows, -1)], dim=1
+    )
+
+
+def _fc1_swiglu_token_fp8(
+    fc1: nn.Module, x: tuple[torch.Tensor, torch.Tensor]
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """fc1 CuTe FP8 GEMM with SwiGLU in its epilogue + per-token FP8 quant."""
+    from sglang.kernels.ops.gemm import gb10_cute_fp8 as g
+    from sglang.kernels.ops.quantization.token_fp8_fused import (
+        quantize_rows_by_partials_fp8,
+        silu_mul_fp8,
+    )
+
+    if getattr(fc1, "bias", None) is not None:
+        return None
+    values, scales = x
+    weight, weight_scale = fc1.weight, fc1.weight_scale
+    reordered = _fc1_rows_reordered(fc1)
+    if not g.eligible(values, weight, scales, weight_scale, torch.bfloat16):
+        if not reordered:
+            return None
+        hidden, _ = fc1(x)
+        return silu_mul_fp8(_fc1_checkpoint_order(hidden))
+    if not reordered:
+        order = g.swiglu_interleave_order(weight.shape[1], weight.device)
+        rows_view = weight.T  # [N, K], contiguous storage
+        rows_view.copy_(rows_view[order])
+        flat_scale = weight_scale.view(-1)
+        flat_scale.copy_(flat_scale[order])
+        fc1._sgl_swiglu_keys = (
+            _fc1_tensor_key(weight),
+            _fc1_tensor_key(weight_scale),
+        )
+    products, partials = g.fp8_cute_mm_swiglu(values, weight, scales, weight_scale)
+    return quantize_rows_by_partials_fp8(products, partials)
+
+
+def _tensor_version(x: torch.Tensor) -> int | None:
+    if x.is_inference():
+        return None
+    return x._version
+
+
+class _ChainSlot:
+    """Shared by a model's blocks: the handoff chain of the block-stack pass in progress."""
+
+    __slots__ = ("chain",)
+
+    def __init__(self) -> None:
+        self.chain = None
+
+
+class _BlockChain:
+    """One pass of the block stack: a block hands the next block its attention input,
+    normalized and quantized in the same kernel as its own MLP gated residual."""
+
+    __slots__ = ("blocks", "params", "pending")
+
+    def __init__(self, blocks, params) -> None:
+        self.blocks = blocks
+        self.params = params
+        self.pending = None
+
+    def successor(self, index: int):
+        """(next block, its AdaLN parameters) when already available without recomputing."""
+        if index + 1 >= len(self.blocks) or self.params is None:
+            return None
+        block = self.blocks[index + 1]
+        return block, self.params[block.layer_index]
+
+    def take(self, index: int, x: torch.Tensor, indices: torch.Tensor):
+        pending, self.pending = self.pending, None
+        if (
+            pending is not None
+            and pending[0] == index
+            and pending[1] is x
+            and pending[2] == _tensor_version(x)
+            and pending[3] is indices
+        ):
+            return pending[4]
+        return None
+
+
+def _gate_rmsnorm_token_fp8(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    norm: nn.Module,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    allow_inplace: bool,
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None:
+    """_modulate_gate (BF16 table) + _modulate_rmsnorm_token_fp8(keep_bf16=False) in one kernel."""
+    from sglang.kernels.ops.quantization.token_fp8_fused import (
+        can_use_gate_rmsnorm_indexed_scale_shift_fp8,
+        gate_rmsnorm_indexed_scale_shift_fp8,
+    )
+
+    if (
+        current_platform.is_npu()
+        or residual.dtype != _BF16_DTYPE
+        or norm.weight is None
+        or not residual.is_cuda
+        or not residual.is_contiguous()
+        or not can_use_gate_rmsnorm_indexed_scale_shift_fp8(
+            residual, gate, other, norm.weight, shift, scale, indices, indices
+        )
+    ):
+        return None
+    eps = norm.eps if norm.eps is not None else torch.finfo(residual.dtype).eps
+    x, q, s = gate_rmsnorm_indexed_scale_shift_fp8(
+        residual,
+        gate,
+        other,
+        norm.weight,
+        shift,
+        scale,
+        indices,
+        eps,
+        out=residual if allow_inplace else None,
+    )
+    return x, (q, s)
+
+
 def _modulate_scale_shift(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -1976,16 +2164,38 @@ class MiniMaxH3MLP(nn.Module):
                 torch.mps.synchronize()
                 torch.mps.empty_cache()
             return out
+        if (
+            isinstance(x, tuple)
+            and _accepts_token_fp8_input(self.fc1)
+            and _accepts_token_fp8_input(self.fc2)
+        ):
+            swiglu = _fc1_swiglu_token_fp8(self.fc1, x)
+            if swiglu is not None:
+                out, _ = self.fc2(swiglu)
+                return out
         hidden, _ = self.fc1(x)
+        if _fc1_rows_reordered(self.fc1):
+            hidden = _fc1_checkpoint_order(hidden)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
+        if _accepts_token_fp8_input(self.fc2) and not current_platform.is_npu():
+            from sglang.kernels.ops.quantization.token_fp8_fused import (
+                can_use_silu_mul_fp8,
+                silu_mul_fp8,
+            )
+
+            if can_use_silu_mul_fp8(hidden):
+                out, _ = self.fc2(silu_mul_fp8(hidden))
+                return out
         out, _ = self.fc2(self._activate(hidden))
         return out
 
     def fc2_input(self, x: torch.Tensor) -> torch.Tensor:
         """fc2's input for ``x``: fc1 and SwiGLU, unquantized layers only."""
         hidden, _ = self.fc1(x)
+        if _fc1_rows_reordered(self.fc1):
+            hidden = _fc1_checkpoint_order(hidden)
         return self._activate(hidden)
 
     def _activate(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -2175,6 +2385,19 @@ class MiniMaxH3DiTBlock(nn.Module):
             )
         )
         self.preserve_input_for_cache_dit = False
+        # Position in the model's block stack and shared handoff chain slot.
+        self._stack_index = -1
+        self._chain_slot: tuple[_ChainSlot, ...] = ()
+
+    def _norm1_rows_unread(self) -> bool:
+        """Attention takes token-FP8 input and reads only the BF16 tensor's shape/device."""
+        return (
+            not _accepts_mxfp8_input(self.attn.qkv_proj)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and _accepts_token_fp8_input(self.attn.qkv_proj)
+            and self.attn.hybrid is None
+            and self.attn.to_gate_compress is None
+        )
 
     def forward(
         self,
@@ -2208,6 +2431,11 @@ class MiniMaxH3DiTBlock(nn.Module):
                 raise ValueError("MiniMax H3 AdaLN cache parameters are required")
             adaln_params = self.adaln_proj(adaln_input)
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = adaln_params
+        chain = (
+            (self._chain_slot[0].chain, self._stack_index)
+            if self._chain_slot and self._chain_slot[0].chain is not None
+            else None
+        )
         # Cache-DiT retains the inputs to its Fn and Mn block ranges. Only the
         # first gated residual writes to that tensor; the second one operates on
         # a block-local buffer.
@@ -2226,15 +2454,43 @@ class MiniMaxH3DiTBlock(nn.Module):
                     h, shift_msa, scale_msa, combined_indices, dtype=_BF16_DTYPE
                 )
         else:
-            h = _modulate_rmsnorm_scale_shift(
-                x,
-                self.norm1,
-                shift_msa,
-                scale_msa,
-                combined_indices,
-                dtype=_BF16_DTYPE,
-                fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
+            fused_norm = MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            rows_unread = (
+                self.attn.hybrid is None and self.attn.to_gate_compress is None
             )
+            handed = (
+                chain[0].take(chain[1], x, combined_indices)
+                if chain is not None
+                else None
+            )
+            token = (
+                (None, handed)
+                if handed is not None and self._norm1_rows_unread()
+                else _modulate_rmsnorm_token_fp8(
+                    x,
+                    self.norm1,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    keep_bf16=not rows_unread,
+                )
+                if fused_norm and _accepts_token_fp8_input(self.attn.qkv_proj)
+                else None
+            )
+            if token is not None:
+                h, h_prequant = token
+                if h is None:
+                    h = x
+            else:
+                h = _modulate_rmsnorm_scale_shift(
+                    x,
+                    self.norm1,
+                    shift_msa,
+                    scale_msa,
+                    combined_indices,
+                    dtype=_BF16_DTYPE,
+                    fused=fused_norm,
+                )
         peer = self._takes_peer_partials(x)
         h = self.attn(
             h,
@@ -2252,6 +2508,56 @@ class MiniMaxH3DiTBlock(nn.Module):
             # two-rank TP: the gate kernels add both ranks' out_proj partial
             # sums as they load them instead of reading an all-reduced tensor
             h = row_parallel_deferred(self.attn.out_proj, h, residual)
+        gated = (
+            _gate_rmsnorm_token_fp8(
+                residual,
+                gate_msa,
+                h,
+                self.norm2,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                allow_inplace=not self.preserve_input_for_cache_dit,
+            )
+            if not peer
+            and not _accepts_mxfp8_input(self.mlp.fc1)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and _accepts_token_fp8_input(self.mlp.fc1)
+            else None
+        )
+        if gated is not None:
+            x, h_token = gated
+            h = self.mlp(h_token)
+            successor = chain[0].successor(chain[1]) if chain is not None else None
+            if successor is not None and successor[0]._norm1_rows_unread():
+                block, params = successor
+                handed = _gate_rmsnorm_token_fp8(
+                    x,
+                    gate_mlp,
+                    h,
+                    block.norm1,
+                    params[0],
+                    params[1],
+                    combined_indices,
+                    allow_inplace=True,
+                )
+                if handed is not None:
+                    x, prequant = handed
+                    chain[0].pending = (
+                        chain[1] + 1,
+                        x,
+                        _tensor_version(x),
+                        combined_indices,
+                        prequant,
+                    )
+                    return x
+            return _modulate_gate(
+                x,
+                gate_mlp,
+                h,
+                combined_indices,
+                dtype=_BF16_DTYPE,
+            )
         if self._fuses_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
         ):
@@ -2292,6 +2598,28 @@ class MiniMaxH3DiTBlock(nn.Module):
                 )
                 h = self.mlp(h)
         else:
+            fused_norm = MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            token = (
+                _modulate_rmsnorm_token_fp8(
+                    x,
+                    self.norm2,
+                    shift_mlp,
+                    scale_mlp,
+                    combined_indices,
+                    keep_bf16=False,
+                )
+                if not peer and fused_norm and _accepts_token_fp8_input(self.mlp.fc1)
+                else None
+            )
+            if token is not None:
+                h = self.mlp(token[1])
+                return _modulate_gate(
+                    residual,
+                    gate_mlp,
+                    h,
+                    combined_indices,
+                    dtype=_BF16_DTYPE,
+                )
             h = _modulate_rmsnorm_scale_shift(
                 x,
                 self.norm2,
@@ -2299,7 +2627,7 @@ class MiniMaxH3DiTBlock(nn.Module):
                 scale_mlp,
                 combined_indices,
                 dtype=_BF16_DTYPE,
-                fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
+                fused=fused_norm,
             )
             # `residual` is block-local here (see above), so this stays
             # in-place even while Cache-DiT is attached.
@@ -3120,6 +3448,13 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 for index in range(arch.num_layers)
             ]
         )
+        # Keep block-stack order and shared handoff slot even when Cache-DiT
+        # wraps `blocks` with CachedBlocks.
+        self._chain_slot = _ChainSlot()
+        self._stack_blocks = tuple(self.blocks)
+        for index, block in enumerate(self.blocks):
+            block._stack_index = index
+            block._chain_slot = (self._chain_slot,)
         # Offload the 50-layer DiT stack before token_refiner. Each
         # LayerwiseOffloadManager ends with model.to(device) for leftovers;
         # putting the 2-layer refiner first would copy the full INT8 DiT onto
@@ -3989,20 +4324,29 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             # (Ulysses) and/or ring-rotates KV across ring ranks; everything
             # else, including the final layer, is row-local. Only the narrow
             # video/audio logits are gathered after the final layer.
-            for block in self.blocks:
-                hidden = block(
-                    hidden,
-                    adaln_input=adaln_input,
-                    combined_indices=block_combined,
-                    rope_cache=rope_cache,
-                    cu_seqlens=cu_seqlens,
-                    cu_seqlens_host=cu_seqlens_host,
-                    max_seqlen=max_seqlen,
-                    subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
-                    ulysses_active=ulysses_ws > 1,
-                    ring_active=ring_ws > 1,
-                    block_adaln_params=block_adaln_params,
-                )
+            stack = self._stack_blocks
+            self._chain_slot.chain = (
+                _BlockChain(stack, block_adaln_params)
+                if all(type(block) is MiniMaxH3DiTBlock for block in stack)
+                else None
+            )
+            try:
+                for block in self.blocks:
+                    hidden = block(
+                        hidden,
+                        adaln_input=adaln_input,
+                        combined_indices=block_combined,
+                        rope_cache=rope_cache,
+                        cu_seqlens=cu_seqlens,
+                        cu_seqlens_host=cu_seqlens_host,
+                        max_seqlen=max_seqlen,
+                        subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                        ulysses_active=ulysses_ws > 1,
+                        ring_active=ring_ws > 1,
+                        block_adaln_params=block_adaln_params,
+                    )
+            finally:
+                self._chain_slot.chain = None
             if spectrum_on:
                 self._h3_spectrum_record_targets(
                     hidden, audio_pos, infer_out_pos, row_start, row_stop
