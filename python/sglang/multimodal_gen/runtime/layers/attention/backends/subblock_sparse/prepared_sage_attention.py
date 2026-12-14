@@ -273,6 +273,7 @@ def _try_head_pipeline_forward(
     query_block_mask: torch.Tensor | None,
     run_dense: bool,
     transport,
+    qknorm_rope=None,
 ) -> torch.Tensor | None:
     if (
         transport is not None
@@ -303,6 +304,7 @@ def _try_head_pipeline_forward(
         layer_enabled=impl.layer_enabled,
         schedule=impl.schedule,
         routed=not run_dense,
+        qknorm_rope=qknorm_rope,
     )
     logger.info_once(
         "MiniMax H3 prepared Sage QKV + GB10 BF16 head-group RDMA overlap (%s) active",
@@ -323,6 +325,7 @@ def prepared_subblock_sage_attention_forward(
     ring_active,
     query_block_mask=None,
     transport=None,
+    qknorm_rope=None,
 ):
     """Return rank-local output, or decline before prepared QKV exchange.
 
@@ -343,23 +346,35 @@ def prepared_subblock_sage_attention_forward(
         if not getattr(dense_impl, "quantize_before_a2a", False):
             return None
         from sglang.multimodal_gen.runtime.layers.attention.backends.prepared_sage_attn import (
+            _load_prepared_dense_sage_kernel,
             prepared_dense_sage_attention_forward,
         )
 
-        try:
-            return prepared_dense_sage_attention_forward(
-                query,
-                key,
-                value,
-                impl=dense_impl,
-                cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
-                ulysses_active=ulysses_active,
-                ring_active=ring_active,
-                transport=transport,
-            )
-        except ImportError:
-            pass
+        # Keep dense collective selection identical whether qknorm_rope is fused or not:
+        # if prepared_dense_sage_attention_forward's kernel is installed, decline before
+        # touching q/k/v so every rank enters the same dense collective.
+        if qknorm_rope is not None:
+            try:
+                _load_prepared_dense_sage_kernel()
+            except ImportError:
+                pass
+            else:
+                return None
+        else:
+            try:
+                return prepared_dense_sage_attention_forward(
+                    query,
+                    key,
+                    value,
+                    impl=dense_impl,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                    ulysses_active=ulysses_active,
+                    ring_active=ring_active,
+                    transport=transport,
+                )
+            except ImportError:
+                pass
     from sglang.multimodal_gen.runtime.distributed import sage_ulysses
     from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
         resolve_prepared_sage_route,
@@ -407,9 +422,12 @@ def prepared_subblock_sage_attention_forward(
         query_block_mask=query_block_mask,
         run_dense=run_dense,
         transport=transport,
+        qknorm_rope=qknorm_rope,
     )
     if pipelined is not None:
         return pipelined
+    if qknorm_rope is not None:
+        return None
     attention = partial(
         PreparedSubBlockSageAttention(
             impl.schedule, query_block_mask, dense=run_dense

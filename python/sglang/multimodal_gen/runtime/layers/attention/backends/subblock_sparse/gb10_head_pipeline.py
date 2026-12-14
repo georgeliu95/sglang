@@ -9,9 +9,15 @@ import os
 import weakref
 from typing import TYPE_CHECKING, Literal
 
+import msgspec
 import torch
 import torch.distributed as dist
 
+from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+    can_use_qknorm_rope_sage_pack,
+    chunk_count,
+    try_qknorm_rope_sage_pack_module,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline_kernels import (
     CakeOperands,
     PeerRows,
@@ -20,6 +26,16 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb1
 
 if TYPE_CHECKING:
     from spark_rdma import SlottedMesh
+
+
+class QKNormRopeSpec(msgspec.Struct, frozen=True):
+    """Parameters for fusing QK-RMSNorm + NeoX RoPE into Sage statistics and packing."""
+
+    q_weight: torch.Tensor
+    k_weight: torch.Tensor
+    cos_sin_cache: torch.Tensor
+    positions: torch.Tensor
+    eps: float
 
 
 def _lowp():
@@ -248,6 +264,42 @@ class PreparedHeadPipeline:
         self.band_order = torch.tensor(
             band_order(self.local_heads, self.world), device=device
         )
+        self._send_band_ptrs = torch.tensor(
+            [band.data_ptr() for band in self.send_band],
+            dtype=torch.int64,
+            device=device,
+        )
+        self._k_partial = torch.empty(
+            (self.heads, chunk_count(self.shard), self.dim),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._v_partial = torch.empty_like(self._k_partial)
+        self._send_stats_local = torch.empty(
+            (self.heads * (6 * self.dim + 2),),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._k_mean_global = torch.empty(
+            (1, self.heads, self.dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self._v_scale_global = torch.empty(
+            (1, self.heads, self.dim),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._q_boundary_final = torch.empty(
+            (self.heads, 2),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._k_boundary_final = torch.empty(
+            (self.heads, 2),
+            dtype=torch.float32,
+            device=device,
+        )
         LOGGER.info(
             "GB10 head-group RDMA pipeline active rank=%s world=%s bands=%s O=bf16 pinned_bytes=%s",
             self.rank,
@@ -412,6 +464,7 @@ class PreparedHeadPipeline:
         *,
         schedule=None,
         routed: bool | None = None,
+        qknorm_rope: QKNormRopeSpec | None = None,
     ) -> torch.Tensor:
         from spark_rdma.integration import RowCopyBatch
 
@@ -425,42 +478,138 @@ class PreparedHeadPipeline:
             routed = bool(layer_enabled and self.used >= schedule.min_seq_len)
 
         self.mesh.check()
-        # Zero trailing padding rows beyond the global live prefix before local_stats, matching sage_ulysses.py.
-        local_used = max(0, min(self.shard, self.used - self.rank * self.shard))
-        if local_used < self.shard:
-            q[local_used:].zero_()
-            k[local_used:].zero_()
-            v[local_used:].zero_()
-        q4, k4, v4 = q[None], k[None], v[None]
-        lowp = _lowp()
+        fused_mod = None
+        if qknorm_rope is not None and can_use_qknorm_rope_sage_pack(
+            q,
+            k,
+            v,
+            qknorm_rope.q_weight,
+            qknorm_rope.k_weight,
+            qknorm_rope.cos_sin_cache,
+            qknorm_rope.positions,
+        ):
+            fused_mod = try_qknorm_rope_sage_pack_module()
+
+        caller = torch.cuda.current_stream()
+        comm = self.comm_stream
+        send_stream = self.input_stream
+        receive_stream = self.receive_stream
+        arrive_stream = self.output_receive
+        deps = self.deps
+
         try:
-            send_stats_local, context = lowp.local_stats(
-                q4, k4, v4, rank=self.rank, world_size=self.world, used_sequence=self.used
-            )
-            if self.q_early:
-                self._post_statistics(send_stats_local)
-                self._quantize_q_bands(q4, context.q_amax)
+            if qknorm_rope is not None and fused_mod is None:
+                from sglang.kernels.ops.diffusion import fused_inplace_qknorm_rope
+
+                fused_inplace_qknorm_rope(
+                    q,
+                    k,
+                    qknorm_rope.q_weight,
+                    qknorm_rope.k_weight,
+                    qknorm_rope.cos_sin_cache,
+                    qknorm_rope.positions,
+                    is_neox=True,
+                    eps=qknorm_rope.eps,
+                    head_dim=self.dim,
+                    rope_dim=qknorm_rope.cos_sin_cache.shape[-1],
+                    round_norm_before_rope=True,
+                )
+            if fused_mod is not None:
+                assert qknorm_rope is not None
+                mod = fused_mod
+                mod.kv_stats_and_q_boundary(
+                    q,
+                    k,
+                    v,
+                    qknorm_rope.q_weight,
+                    qknorm_rope.k_weight,
+                    qknorm_rope.cos_sin_cache,
+                    qknorm_rope.positions,
+                    self._send_band_ptrs,
+                    self._k_partial,
+                    self._v_partial,
+                    self._send_stats_local,
+                    self.rank,
+                    self.world,
+                    self.used,
+                    qknorm_rope.eps,
+                )
+                self._post_statistics(self._send_stats_local)
+                # Overlap interior Q norm+RoPE+amax+INT8 packing with the in-flight RDMA stats AllGather.
+                mod.q_interior_pack(
+                    q,
+                    qknorm_rope.q_weight,
+                    qknorm_rope.cos_sin_cache,
+                    qknorm_rope.positions,
+                    self._send_band_ptrs,
+                    self.rank,
+                    self.world,
+                    self.used,
+                    qknorm_rope.eps,
+                )
                 self._wait_statistics()
+                mod.finalize_and_pack_q_boundary(
+                    self.statistics,
+                    q,
+                    self._send_band_ptrs,
+                    self._k_mean_global,
+                    self._v_scale_global,
+                    self._q_boundary_final,
+                    self._k_boundary_final,
+                    self.rank,
+                    self.world,
+                    self.used,
+                )
+                v_scale_global = self._v_scale_global
+
+                self._wait_output_sent(caller)
+                own_tokens = []
+                for g in range(self.groups):
+                    mod.quant_kv_fused_band(
+                        k,
+                        v,
+                        self._k_mean_global,
+                        self._k_boundary_final,
+                        self._v_scale_global,
+                        self.send_band[g],
+                        g,
+                        self.rank,
+                        self.world,
+                        self.used,
+                    )
+                    deps.link(("quant", g), caller, send_stream)
+                    self.mesh.post(g, send_stream)
+                    own_tokens.append(deps.signal(("own", g), send_stream))
             else:
-                self._post_statistics(send_stats_local)
-                self._wait_statistics()
-            stats = lowp.finalize_stats(self.statistics, context, k4)
+                # Zero trailing padding rows beyond the global live prefix before local_stats, matching sage_ulysses.py.
+                local_used = max(0, min(self.shard, self.used - self.rank * self.shard))
+                if local_used < self.shard:
+                    q[local_used:].zero_()
+                    k[local_used:].zero_()
+                    v[local_used:].zero_()
+                q4, k4, v4 = q[None], k[None], v[None]
+                lowp = _lowp()
+                send_stats_local, context = lowp.local_stats(
+                    q4, k4, v4, rank=self.rank, world_size=self.world, used_sequence=self.used
+                )
+                if self.q_early:
+                    self._post_statistics(send_stats_local)
+                    self._quantize_q_bands(q4, context.q_amax)
+                    self._wait_statistics()
+                else:
+                    self._post_statistics(send_stats_local)
+                    self._wait_statistics()
+                stats = lowp.finalize_stats(self.statistics, context, k4)
+                v_scale_global = stats.v_scale_global
 
-            caller = torch.cuda.current_stream()
-            comm = self.comm_stream
-            send_stream = self.input_stream
-            receive_stream = self.receive_stream
-            arrive_stream = self.output_receive
-            deps = self.deps
-
-            self._wait_output_sent(caller)
-            own_tokens = []
-            per_band = band_stats(stats, self.local_heads, self.world, self.band_order)
-            for g in range(self.groups):
-                self._quantize_band(g, q4, k4, v4, per_band[g])
-                deps.link(("quant", g), caller, send_stream)
-                self.mesh.post(g, send_stream)
-                own_tokens.append(deps.signal(("own", g), send_stream))
+                self._wait_output_sent(caller)
+                own_tokens = []
+                per_band = band_stats(stats, self.local_heads, self.world, self.band_order)
+                for g in range(self.groups):
+                    self._quantize_band(g, q4, k4, v4, per_band[g])
+                    deps.link(("quant", g), caller, send_stream)
+                    self.mesh.post(g, send_stream)
+                    own_tokens.append(deps.signal(("own", g), send_stream))
 
             ready_tokens = []
             with torch.cuda.stream(receive_stream):
@@ -475,7 +624,7 @@ class PreparedHeadPipeline:
             output.record_stream(arrive_stream)
             if self.attn_stream is not None:
                 output.record_stream(self.attn_stream)
-                stats.v_scale_global.record_stream(self.attn_stream)
+                v_scale_global.record_stream(self.attn_stream)
                 if mask is not None:
                     mask.record_stream(self.attn_stream)
                 deps.link("caller>attn", caller, self.attn_stream)
@@ -493,7 +642,7 @@ class PreparedHeadPipeline:
                 with torch.cuda.stream(attend_on):
                     deps.wait(("ready", g), attend_on, ready_tokens[g])
                     band = self._prepare_band(g, schedule, mask, routed, softmax_scale)
-                    vs = stats.v_scale_global[:, start : start + count].contiguous()
+                    vs = v_scale_global[:, start : start + count].contiguous()
                     attn = self._attend(band, vs, softmax_scale)
                     del band
 
@@ -622,6 +771,7 @@ def forward(
     layer_enabled: bool = True,
     schedule=None,
     routed: bool | None = None,
+    qknorm_rope: QKNormRopeSpec | None = None,
 ) -> torch.Tensor:
     global _active
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
@@ -639,6 +789,7 @@ def forward(
             layer_enabled,
             schedule=schedule,
             routed=routed,
+            qknorm_rope=qknorm_rope,
         )
     except BaseException:
         if _active is inst:

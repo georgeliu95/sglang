@@ -1342,6 +1342,79 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     )
 
 
+def _minimax_h3_qknorm_rope_prepared_sage_attention(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rope_cache: tuple[torch.Tensor, torch.Tensor],
+    *,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+    subblock_sparse_query_block_mask: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Fuse QK-RMSNorm + RoPE into the GB10 prepared-Sage head-group RDMA pipeline.
+
+    Returns None without mutating q/k/v whenever the fused GB10 head-pipeline
+    route is not active, so the caller keeps the standard QK-norm + RoPE path.
+    """
+    if (
+        torch.cuda.is_current_stream_capturing()
+        or (attention.bcg_breakpoint and is_in_breakable_cuda_graph())
+        or attention.q_norm.eps != attention.k_norm.eps
+    ):
+        return None
+    if cu_seqlens_host == ():
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+    _minimax_h3_bind_attention_backend(attention, q.dtype)
+    if (
+        attention._attention_backend_enum
+        is not AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+        or not attention._attention_impl.schedule.quantize_before_a2a
+    ):
+        return None
+    cos_sin_cache, positions = rope_cache
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+        can_use_qknorm_rope_sage_pack,
+    )
+
+    if not can_use_qknorm_rope_sage_pack(
+        q,
+        k,
+        v,
+        attention.q_norm.weight,
+        attention.k_norm.weight,
+        cos_sin_cache,
+        positions,
+    ):
+        return None
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline import (
+        QKNormRopeSpec,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+        prepared_subblock_sage_attention_forward,
+    )
+
+    return prepared_subblock_sage_attention_forward(
+        q,
+        k,
+        v,
+        impl=attention._attention_impl,
+        cu_seqlens_host=cu_seqlens_host,
+        max_seqlen=max_seqlen,
+        ulysses_active=True,
+        ring_active=False,
+        query_block_mask=subblock_sparse_query_block_mask,
+        qknorm_rope=QKNormRopeSpec(
+            q_weight=attention.q_norm.weight,
+            k_weight=attention.k_norm.weight,
+            cos_sin_cache=cos_sin_cache,
+            positions=positions,
+            eps=attention.q_norm.eps,
+        ),
+    )
+
+
 def _minimax_h3_attention_core_impl(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
@@ -2041,6 +2114,18 @@ class MiniMaxH3Attention(nn.Module):
             cos_sin_cache, positions = rope_cache
             if self._use_fused_qknorm_rope:
                 if ulysses_active and not ring_active:
+                    out = _minimax_h3_qknorm_rope_prepared_sage_attention(
+                        self,
+                        q,
+                        k,
+                        v,
+                        rope_cache,
+                        cu_seqlens_host=cu_seqlens_host,
+                        max_seqlen=max_seqlen,
+                        subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                    )
+                    if out is not None:
+                        return out.reshape(total, self.num_heads * self.head_dim)
                     out = _minimax_h3_qknorm_rope_pipelined_attention(
                         self,
                         q,
