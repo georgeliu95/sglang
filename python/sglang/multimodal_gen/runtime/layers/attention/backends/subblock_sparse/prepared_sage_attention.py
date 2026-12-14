@@ -9,6 +9,7 @@ approximate path, including when layout/pooling fusion is disabled.
 
 from __future__ import annotations
 
+import functools
 import os
 from functools import partial
 from typing import TYPE_CHECKING
@@ -32,7 +33,38 @@ logger = init_logger(__name__)
 BLOCK = 64
 
 
+_GB10_CAPABILITY = (12, 1)
+
+
+def _gb10_sage_fwd():
+    """Return gb10_sage_cake_attn's entry point on GB10 (SM121) when installed, else None."""
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != _GB10_CAPABILITY
+    ):
+        return None
+    try:
+        from gb10_sage_cake_attn import bsa_attn_sm120_blk64_sage_fwd
+    except ImportError as exc:
+        if exc.name != "gb10_sage_cake_attn":
+            logger.warning(
+                "gb10_sage_cake_attn is present but does not load (%s); "
+                "using FlashInfer's Sage attention",
+                exc,
+            )
+        return None
+    return bsa_attn_sm120_blk64_sage_fwd
+
+
+@functools.lru_cache(maxsize=1)
 def load_bsa_attn_sm120_blk64_sage_fwd():
+    """SM120 Sage 64-block sparse attention entry point: gb10_sage_cake_attn on GB10
+    when installed, otherwise FlashInfer's."""
+    kernel = _gb10_sage_fwd()
+    if kernel is not None:
+        logger.info("Sage sparse attention: gb10_sage_cake_attn")
+        return kernel
+    logger.info("Sage sparse attention: FlashInfer")
     return _load_sm120_sage_ops()[1]
 
 
