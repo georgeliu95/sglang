@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import dataclasses
-import functools
 import logging
 import os
 import weakref
@@ -34,7 +33,7 @@ _STAT_FIELDS = ("k_mean_global", "v_scale_global", "q_amax_final", "k_amax_final
 _Q_EARLY_BANDS = 4
 _DEFAULT_PORT = 20841
 _SUPPORTED_WORLDS = (2, 4, 8)
-_MIN_HW_CONNECTIONS_FOR_FLAGS = 5  # caller + 4 side streams must each get a distinct HW queue
+_MIN_HW_CONNECTIONS_FOR_FLAGS = 6  # caller + 5 side streams must each get a distinct HW queue
 
 
 def band_chunk_bytes(shard: int, count: int, dim: int = 128) -> int:
@@ -103,31 +102,9 @@ def pinned_bytes(world: int, shape: tuple[int, int, int]) -> int:
     return slotted_mesh_host_need(world, slot_specs(world, shape), shared_progress=True)
 
 
-@functools.lru_cache(maxsize=4)
-def _static_block_sizes(used: int, device_index: int) -> torch.Tensor:
-    device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cuda")
-    blocks = -(-used // 64)
-    sizes = torch.full((blocks,), 64, dtype=torch.int32, device=device)
-    sizes[-1] = used - 64 * (blocks - 1)
-    return sizes
-
-
-@functools.lru_cache(maxsize=4)
-def _static_dense_indices(
-    batch: int, count: int, blocks: int, device_index: int
-) -> torch.Tensor:
-    device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cuda")
-    return (
-        torch.arange(blocks, dtype=torch.int32, device=device)
-        .view(1, 1, 1, blocks)
-        .expand(batch, count, blocks, blocks)
-        .contiguous()
-    )
-
-
 def _deps_mode() -> str:
     # GB10 slows concurrent GEMMs by ~30% when >=3 queues poll packed CUDA events (SysL2 slice contention);
-    # flag mode avoids that when CUDA_DEVICE_MAX_CONNECTIONS gives each of the 5 streams its own HW queue.
+    # flag mode avoids that when CUDA_DEVICE_MAX_CONNECTIONS gives each of the 6 streams its own HW queue.
     try:
         connections = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
     except ValueError:
@@ -184,15 +161,19 @@ class PreparedHeadPipeline:
             dtype=torch.float32,
             device=device,
         )
-        # Four side streams plus caller stay within GB10's 8 default HW connections, avoiding queue sharing.
+        # Five side streams plus caller stay within GB10's 8 default HW connections, avoiding queue sharing.
+        # Alternating odd bands onto attn_stream fills the 43 idle SMs during each 1-head 5-CTA tail wave.
         self.comm_stream = torch.cuda.Stream()
         self.input_stream = torch.cuda.Stream()
         self.receive_stream = torch.cuda.Stream()
         self.output_receive = torch.cuda.Stream()
+        self.attn_stream = torch.cuda.Stream() if self.groups > 1 else None
 
         keys: list[object] = [
             ("join", name) for name in ("output_receive", "comm", "send", "receive")
         ]
+        if self.attn_stream is not None:
+            keys.extend(("caller>attn", ("join", "attn")))
         keys += [
             (kind, g)
             for g in range(self.groups)
@@ -203,6 +184,15 @@ class PreparedHeadPipeline:
             CakeOperands(self.world, self.shard, count, used, device)
             for _, count in self.bands
         ]
+        blocks = -(-used // 64)
+        self._block_sizes = torch.full((blocks,), 64, dtype=torch.int32, device=device)
+        self._block_sizes[-1] = used - 64 * (blocks - 1)
+        self._dense_indices = (
+            torch.arange(blocks, dtype=torch.int32, device=device)
+            .view(1, 1, 1, blocks)
+            .expand(1, 1, blocks, blocks)
+            .contiguous()
+        )
         lowp = _lowp()
         self.q_early = self.shard % lowp.Q_GROUP == 0
         self.q_early_bands = min(_Q_EARLY_BANDS, len(self.bands))
@@ -359,13 +349,11 @@ class PreparedHeadPipeline:
             route_prequantized,
         )
 
-        count = self.bands[g][1]
         blocks = -(-self.used // 64)
         cq, ck, cv, cqs, cks = self.cake[g].fill(
             self.recv_band[g], self.send_band[g], self.rank
         )
-        dev_idx = cq.device.index if cq.device.index is not None else -1
-        sizes = _static_block_sizes(self.used, dev_idx)
+        sizes = self._block_sizes
         counts = None
         if routed:
             index, topk = route_prequantized(
@@ -382,7 +370,7 @@ class PreparedHeadPipeline:
                 index, counts = mixed_row_indices(index, mask, blocks)
                 topk = blocks
         else:
-            index = _static_dense_indices(1, count, blocks, dev_idx)
+            index = self._dense_indices
             topk = blocks
         return (cq, ck, cv, cqs, cks, index, topk, sizes, counts)
 
@@ -485,29 +473,42 @@ class PreparedHeadPipeline:
                 (self.shard, self.heads, self.dim), device=q.device, dtype=q.dtype
             )
             output.record_stream(arrive_stream)
+            if self.attn_stream is not None:
+                output.record_stream(self.attn_stream)
+                stats.v_scale_global.record_stream(self.attn_stream)
+                if mask is not None:
+                    mask.record_stream(self.attn_stream)
+                deps.link("caller>attn", caller, self.attn_stream)
             output_i32 = output.view(self.shard, -1).view(torch.int32)
             row_bytes = self.heads * self.dim * output.element_size()
 
             for g, (head_start, count) in enumerate(self.bands):
                 start = self.rank * self.local_heads + head_start
-                deps.wait(("ready", g), caller, ready_tokens[g])
-                band = self._prepare_band(g, schedule, mask, routed, softmax_scale)
-                vs = stats.v_scale_global[:, start : start + count].contiguous()
-                attn = self._attend(band, vs, softmax_scale)
-                del band
-
                 width_words = count * self.dim // 2
-                scatter_bf16_output(
-                    attn,
-                    output_i32,
-                    self.send_out_band[g],
-                    own_col=(self.rank * self.local_heads + head_start) * (self.dim // 2),
-                    own_rank=self.rank,
-                    shard=self.shard,
-                    used=self.used,
-                    width_words=width_words,
+                attend_on = (
+                    caller
+                    if self.attn_stream is None or g % 2 == 0
+                    else self.attn_stream
                 )
-                produced_comm = deps.signal(("computed_comm", g), caller)
+                with torch.cuda.stream(attend_on):
+                    deps.wait(("ready", g), attend_on, ready_tokens[g])
+                    band = self._prepare_band(g, schedule, mask, routed, softmax_scale)
+                    vs = stats.v_scale_global[:, start : start + count].contiguous()
+                    attn = self._attend(band, vs, softmax_scale)
+                    del band
+
+                    scatter_bf16_output(
+                        attn,
+                        output_i32,
+                        self.send_out_band[g],
+                        own_col=(self.rank * self.local_heads + head_start)
+                        * (self.dim // 2),
+                        own_rank=self.rank,
+                        shard=self.shard,
+                        used=self.used,
+                        width_words=width_words,
+                    )
+                    produced_comm = deps.signal(("computed_comm", g), attend_on)
                 with torch.cuda.stream(comm):
                     deps.wait(("computed_comm", g), comm, produced_comm)
                     self.mesh.post(self.groups + g, comm)
@@ -551,12 +552,15 @@ class PreparedHeadPipeline:
                                 ]
                             ).submit(arrive_stream)
 
-            for name, stream in (
+            joins: list[tuple[str, torch.cuda.Stream]] = [
                 ("output_receive", arrive_stream),
                 ("comm", comm),
                 ("send", send_stream),
                 ("receive", receive_stream),
-            ):
+            ]
+            if self.attn_stream is not None:
+                joins.append(("attn", self.attn_stream))
+            for name, stream in joins:
                 deps.link(("join", name), stream, caller)
             self.mesh.check()
             return output

@@ -57,8 +57,10 @@ def test_band_stats_preserves_metadata_fields_and_head_interleaving():
 def test_deps_mode_falls_back_to_events_under_low_hw_connections(monkeypatch):
     monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
     assert ghp._deps_mode() == "flags"
-    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "4")
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "5")
     assert ghp._deps_mode() == "events"
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "6")
+    assert ghp._deps_mode() == "flags"
     monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "8")
     assert ghp._deps_mode() == "flags"
 

@@ -187,6 +187,8 @@ class CuteScoreKernel:
             num_k = cute.size(tCrQ, mode=[2])
             for kb in cutlass.range_constexpr(num_k):
                 cute.copy(s2r_q, tCsQ_v[None, None, kb, 0], tCrQ_v[None, None, kb])
+            # Order generic-proxy ldmatrix reads before async-proxy TMA reuses shared memory.
+            cute.arch.fence_view_async_shared()
             q_pipe.consumer_release(q_cons)
 
             c_id = thr_mma.partition_C(cute.make_identity_tensor((self.bm, self.bn)))
@@ -212,6 +214,8 @@ class CuteScoreKernel:
                     if cutlass.const_expr(kb + 1 < num_k):
                         cute.copy(s2r_k, tCsK_v[None, None, kb + 1, stage_idx], tCrK_v[None, None, nxt])
                     cute.gemm(tiled_mma, acc, tCrQ[None, None, kb], tCrK[None, None, cur], acc)
+                # Order generic-proxy ldmatrix reads before async-proxy TMA overwrites this K stage.
+                cute.arch.fence_view_async_shared()
                 k_pipe.consumer_release(k_cons)
                 k_cons.advance()
 
@@ -453,6 +457,8 @@ class CuteScoreTopkKernel:
             num_k = cute.size(tCrQ, mode=[2])
             for kb in cutlass.range_constexpr(num_k):
                 cute.copy(s2r_q, tCsQ_v[None, None, kb, 0], tCrQ_v[None, None, kb])
+            # Order generic-proxy ldmatrix reads before async-proxy TMA reuses shared memory.
+            cute.arch.fence_view_async_shared()
             q_pipe.consumer_release(q_cons)
 
             c_id = thr_mma.partition_C(cute.make_identity_tensor((self.bm, self.bn)))
@@ -474,6 +480,8 @@ class CuteScoreTopkKernel:
                     if cutlass.const_expr(kb + 1 < num_k):
                         cute.copy(s2r_k, tCsK_v[None, None, kb + 1, stage_idx], tCrK_v[None, None, nxt])
                     cute.gemm(tiled_mma, acc, tCrQ[None, None, kb], tCrK[None, None, cur], acc)
+                # Order generic-proxy ldmatrix reads before async-proxy TMA overwrites this K stage.
+                cute.arch.fence_view_async_shared()
                 k_pipe.consumer_release(k_cons)
                 k_cons.advance()
 
