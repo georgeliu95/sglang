@@ -224,6 +224,93 @@ class PreparedSubBlockSageAttention:
         return out
 
 
+_HEAD_PIPELINE_FORWARD = None
+_HEAD_PIPELINE_CHECKED = False
+_HEAD_PIPELINE_GROUP_VOTE: dict[int, bool] = {}
+
+
+def _load_head_pipeline_forward():
+    global _HEAD_PIPELINE_FORWARD, _HEAD_PIPELINE_CHECKED
+    if not _HEAD_PIPELINE_CHECKED:
+        _HEAD_PIPELINE_CHECKED = True
+        try:
+            from spark_rdma import SlottedMesh  # noqa: F401
+            from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline import (
+                forward as rdma_forward,
+            )
+
+            _HEAD_PIPELINE_FORWARD = rdma_forward
+        except ImportError:
+            _HEAD_PIPELINE_FORWARD = None
+    return _HEAD_PIPELINE_FORWARD
+
+
+def _group_supports_head_pipeline(group) -> bool:
+    key = id(group)
+    cached = _HEAD_PIPELINE_GROUP_VOTE.get(key)
+    if cached is not None:
+        return cached
+    local = _load_head_pipeline_forward() is not None
+    if group is None or not torch.distributed.is_initialized():
+        _HEAD_PIPELINE_GROUP_VOTE[key] = local
+        return local
+    flag = torch.tensor([1 if local else 0], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN, group=group)
+    agreed = bool(int(flag.item()) == 1)
+    _HEAD_PIPELINE_GROUP_VOTE[key] = agreed
+    return agreed
+
+
+def _try_head_pipeline_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    group,
+    used: int,
+    world: int,
+    impl,
+    query_block_mask: torch.Tensor | None,
+    run_dense: bool,
+    transport,
+) -> torch.Tensor | None:
+    if (
+        transport is not None
+        or not query.is_cuda
+        or query.dtype != torch.bfloat16
+        or query.ndim != 3
+        or query.shape[2] != 128
+        or world not in (2, 4, 8)
+        or query.shape[1] % world != 0
+    ):
+        return None
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    if not nccl_free():
+        return None
+    if not _group_supports_head_pipeline(group):
+        return None
+    rdma_forward = _load_head_pipeline_forward()
+    if rdma_forward is None:
+        return None
+    result = rdma_forward(
+        query,
+        key,
+        value,
+        used=used,
+        softmax_scale=impl.softmax_scale,
+        mask=None if run_dense else query_block_mask,
+        layer_enabled=impl.layer_enabled,
+        schedule=impl.schedule,
+        routed=not run_dense,
+    )
+    logger.info_once(
+        "MiniMax H3 prepared Sage QKV + GB10 BF16 head-group RDMA overlap (%s) active",
+        "dense" if run_dense else "SSA",
+    )
+    return result
+
+
 def prepared_subblock_sage_attention_forward(
     query,
     key,
@@ -309,6 +396,20 @@ def prepared_subblock_sage_attention_forward(
             raise ValueError(
                 "H3 prepared Sage QKV requires the live sparse query-block mask"
             )
+    pipelined = _try_head_pipeline_forward(
+        query,
+        key,
+        value,
+        group=group,
+        used=used,
+        world=world,
+        impl=impl,
+        query_block_mask=query_block_mask,
+        run_dense=run_dense,
+        transport=transport,
+    )
+    if pipelined is not None:
+        return pipelined
     attention = partial(
         PreparedSubBlockSageAttention(
             impl.schedule, query_block_mask, dense=run_dense

@@ -1,0 +1,643 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Lossless BF16 head-group RDMA overlap pipeline for MiniMax-H3 prepared Sage attention on GB10."""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import logging
+import os
+import weakref
+from typing import TYPE_CHECKING, Literal
+
+import torch
+import torch.distributed as dist
+
+from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline_kernels import (
+    CakeOperands,
+    PeerRows,
+    scatter_bf16_output,
+)
+
+if TYPE_CHECKING:
+    from spark_rdma import SlottedMesh
+
+
+def _lowp():
+    from flashinfer.comm import _ulysses_lowp as lowp
+
+    return lowp
+
+LOGGER = logging.getLogger(__name__)
+_STAT_FIELDS = ("k_mean_global", "v_scale_global", "q_amax_final", "k_amax_final")
+# Four bands cover the ~0.3 ms statistics all-gather without delaying band 0 behind full Q quant.
+_Q_EARLY_BANDS = 4
+_DEFAULT_PORT = 20841
+_SUPPORTED_WORLDS = (2, 4, 8)
+_MIN_HW_CONNECTIONS_FOR_FLAGS = 5  # caller + 4 side streams must each get a distinct HW queue
+
+
+def band_chunk_bytes(shard: int, count: int, dim: int = 128) -> int:
+    """Byte size of one FlashInfer batch-1 Sage2 head-band payload (128-byte aligned)."""
+    widths = (dim, dim, dim, (shard + 62) // 32 * 4, (shard + 126) // 64 * 4)
+    lengths = (shard, shard, shard, 1, 1)
+    raw = sum(n * count * width for n, width in zip(lengths, widths, strict=True))
+    return -(-raw // 128) * 128
+
+
+def band_order(local_heads: int, world: int) -> list[int]:
+    """Interleave each rank's head g into band g = [g * world, (g + 1) * world)."""
+    return [rank * local_heads + head for head in range(local_heads) for rank in range(world)]
+
+
+def band_stats(
+    stats, local_heads: int, world: int, order: torch.Tensor | None = None
+) -> list:
+    """Slice global Sage statistics into per-band views matching band_order."""
+    idx = (
+        order
+        if order is not None
+        else torch.tensor(band_order(local_heads, world), device=stats.k_mean_global.device)
+    )
+    reordered = {
+        name: getattr(stats, name).index_select(1, idx).contiguous()
+        for name in _STAT_FIELDS
+    }
+    return [
+        dataclasses.replace(
+            stats,
+            **{
+                name: tensor[:, g * world : (g + 1) * world].contiguous()
+                for name, tensor in reordered.items()
+            },
+        )
+        for g in range(local_heads)
+    ]
+
+
+def slot_specs(
+    world: int, shape: tuple[int, int, int]
+) -> list[tuple[int, Literal["all_to_all", "all_gather"]]]:
+    """SlottedMesh slot descriptors: G input bands, G BF16 output bands, 1 float32 statistics row."""
+    shard, heads, dim = shape
+    if world not in _SUPPORTED_WORLDS or heads % world != 0 or dim != 128:
+        raise ValueError(
+            f"GB10 head pipeline requires world in {_SUPPORTED_WORLDS}, heads % world == 0, dim == 128; got world={world}, shape={shape}"
+        )
+    groups = heads // world
+    in_bytes = band_chunk_bytes(shard, 1, dim)
+    out_bytes = shard * dim * 2
+    stats_bytes = heads * (6 * dim + 2) * 4
+    specs: list[tuple[int, Literal["all_to_all", "all_gather"]]] = [
+        (in_bytes, "all_to_all")
+    ] * groups
+    specs += [(out_bytes, "all_to_all")] * groups
+    specs.append((stats_bytes, "all_gather"))
+    return specs
+
+
+def pinned_bytes(world: int, shape: tuple[int, int, int]) -> int:
+    """Host-pool bytes one PreparedHeadPipeline(world, shape) takes on each rank (shared progress thread)."""
+    from spark_rdma import slotted_mesh_host_need
+
+    return slotted_mesh_host_need(world, slot_specs(world, shape), shared_progress=True)
+
+
+@functools.lru_cache(maxsize=4)
+def _static_block_sizes(used: int, device_index: int) -> torch.Tensor:
+    device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cuda")
+    blocks = -(-used // 64)
+    sizes = torch.full((blocks,), 64, dtype=torch.int32, device=device)
+    sizes[-1] = used - 64 * (blocks - 1)
+    return sizes
+
+
+@functools.lru_cache(maxsize=4)
+def _static_dense_indices(
+    batch: int, count: int, blocks: int, device_index: int
+) -> torch.Tensor:
+    device = torch.device("cuda", device_index) if device_index >= 0 else torch.device("cuda")
+    return (
+        torch.arange(blocks, dtype=torch.int32, device=device)
+        .view(1, 1, 1, blocks)
+        .expand(batch, count, blocks, blocks)
+        .contiguous()
+    )
+
+
+def _deps_mode() -> str:
+    # GB10 slows concurrent GEMMs by ~30% when >=3 queues poll packed CUDA events (SysL2 slice contention);
+    # flag mode avoids that when CUDA_DEVICE_MAX_CONNECTIONS gives each of the 5 streams its own HW queue.
+    try:
+        connections = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+    except ValueError:
+        connections = 8
+    return "flags" if connections >= _MIN_HW_CONNECTIONS_FOR_FLAGS else "events"
+
+
+def _close_mesh(mesh_ref: list[SlottedMesh], device: torch.device) -> None:
+    if not mesh_ref:
+        return
+    mesh = mesh_ref.pop()
+    try:
+        torch.cuda.synchronize(device)
+    finally:
+        mesh.close()
+
+
+class PreparedHeadPipeline:
+    """Reusable lossless BF16 head-group RDMA overlap pipeline for one `(group, shape, used)` geometry."""
+
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        shape: tuple[int, int, int],
+        used: int,
+        *,
+        port: int = _DEFAULT_PORT,
+    ) -> None:
+        from spark_rdma import SlottedMesh
+        from spark_rdma.integration import StreamDeps
+
+        self.group = group
+        self.shape = shape
+        self.used = used
+        self.world = dist.get_world_size(group)
+        self.rank = dist.get_rank(group)
+        self.shard, self.heads, self.dim = shape
+        if self.world not in _SUPPORTED_WORLDS or self.heads % self.world != 0:
+            raise ValueError("GB10 head pipeline needs equally sharded heads on 2, 4 or 8 ranks")
+        if self.dim != 128:
+            raise ValueError("GB10 head pipeline requires head dimension 128")
+
+        self.local_heads = self.heads // self.world
+        self.groups = self.local_heads
+        self.bands = tuple((head, 1) for head in range(self.local_heads))
+        self.stats_slot = 2 * self.groups
+        self._output_slots = list(range(self.groups, 2 * self.groups))
+        self._output_unsent = False
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.device = device
+        self.statistics = torch.empty(
+            (self.world * self.heads * (6 * self.dim + 2),),
+            dtype=torch.float32,
+            device=device,
+        )
+        # Four side streams plus caller stay within GB10's 8 default HW connections, avoiding queue sharing.
+        self.comm_stream = torch.cuda.Stream()
+        self.input_stream = torch.cuda.Stream()
+        self.receive_stream = torch.cuda.Stream()
+        self.output_receive = torch.cuda.Stream()
+
+        keys: list[object] = [
+            ("join", name) for name in ("output_receive", "comm", "send", "receive")
+        ]
+        keys += [
+            (kind, g)
+            for g in range(self.groups)
+            for kind in ("own", "ready", "computed_comm", "posted", "quant")
+        ]
+        self.deps = StreamDeps(keys, mode=_deps_mode(), device=device)
+        self.cake = [
+            CakeOperands(self.world, self.shard, count, used, device)
+            for _, count in self.bands
+        ]
+        lowp = _lowp()
+        self.q_early = self.shard % lowp.Q_GROUP == 0
+        self.q_early_bands = min(_Q_EARLY_BANDS, len(self.bands))
+        if self.q_early:
+            self.q_scale_offset = int(
+                lowp.payload_spec(
+                    batch_size=1,
+                    local_sequence=self.shard,
+                    num_heads=self.world,
+                    head_dim=self.dim,
+                    world_size=self.world,
+                )["q_scale_offset"]
+            )
+
+        specs = slot_specs(self.world, shape)
+        self.mesh = SlottedMesh(
+            group,
+            specs,
+            base_port=port,
+            progress_group=port,
+            qps=4,
+            chunk=4 << 20,
+            window_bytes=None,
+        )
+        self._mesh_ref = [self.mesh]
+        self._release = weakref.finalize(self, _close_mesh, self._mesh_ref, device)
+        self._release.atexit = False
+
+        for slot_idx in range(len(specs)):
+            self.mesh.send_slot(slot_idx).zero_()
+            self.mesh.recv_slot(slot_idx).zero_()
+        torch.cuda.current_stream(device).synchronize()
+
+        self.send_band = [self.mesh.send_slot(g) for g in range(self.groups)]
+        self.recv_band = [self.mesh.recv_slot(g) for g in range(self.groups)]
+        self.send_out_band = [
+            self.mesh.send_slot(self.groups + g).view(torch.int32)
+            for g in range(self.groups)
+        ]
+        self.recv_out_band = [
+            self.mesh.recv_slot(self.groups + g).view(torch.int32)
+            for g in range(self.groups)
+        ]
+        self.recv_outputs = {
+            peer: [self.mesh.recv_peer(self.groups + g, peer) for g in range(self.groups)]
+            for peer in self.mesh.arrival_order
+        }
+        self.send_stats = self.mesh.send_slot(self.stats_slot).view(torch.float32)
+        self.recv_stats = {
+            peer: self.mesh.recv_peer(self.stats_slot, peer).view(torch.float32)
+            for peer in self.mesh.arrival_order
+        }
+        self.band_order = torch.tensor(
+            band_order(self.local_heads, self.world), device=device
+        )
+        LOGGER.info(
+            "GB10 head-group RDMA pipeline active rank=%s world=%s bands=%s O=bf16 pinned_bytes=%s",
+            self.rank,
+            self.world,
+            self.groups,
+            pinned_bytes(self.world, shape),
+        )
+
+    def close(self) -> None:
+        if self._release.alive and self._output_unsent:
+            try:
+                self._wait_output_sent(torch.cuda.current_stream(self.device))
+            except Exception:
+                self.mesh.fail()
+        self._release()
+
+    def _post_statistics(self, send: torch.Tensor) -> None:
+        caller = torch.cuda.current_stream()
+        gathered = self.statistics.view(self.world, -1)
+        local = send.reshape(-1)
+        gathered[self.rank].copy_(local)
+        self.send_stats.copy_(local)
+        self.mesh.post(self.stats_slot, caller)
+
+    def _wait_statistics(self) -> None:
+        caller = torch.cuda.current_stream()
+        gathered = self.statistics.view(self.world, -1)
+        for peer in self.mesh.arrival_order:
+            self.mesh.wait(self.stats_slot, caller, peers=(peer,))
+            gathered[peer].copy_(self.recv_stats[peer])
+
+    def _quantize_q_bands(self, q4: torch.Tensor, q_amax: torch.Tensor) -> None:
+        lowp = _lowp()
+        module, pdl = lowp.get_ulysses_lowp_module(), lowp._resolve_pdl(None, q4)
+        q_bands = q_amax.index_select(1, self.band_order)
+        for g, (start, _) in enumerate(self.bands[: self.q_early_bands]):
+            out = self.send_band[g]
+            out[:, self.q_scale_offset :].zero_()
+            module.ulysses_lowp_quant_q_int8_pack(
+                q4[:, :, slice(start, None, self.local_heads)],
+                q_bands[:, g * self.world : (g + 1) * self.world],
+                out,
+                self.rank,
+                self.world,
+                pdl,
+            )
+
+    def _quantize_band(
+        self, g: int, q4: torch.Tensor, k4: torch.Tensor, v4: torch.Tensor, stats
+    ) -> None:
+        lowp = _lowp()
+        heads = slice(self.bands[g][0], None, self.local_heads)
+        if self.q_early and g < self.q_early_bands:
+            lowp.get_ulysses_lowp_module().ulysses_lowp_quant_kv_int8_fp8_pack(
+                k4[:, :, heads],
+                v4[:, :, heads],
+                stats.k_mean_global,
+                stats.k_amax_final,
+                stats.v_scale_global,
+                self.send_band[g],
+                self.rank,
+                self.world,
+                lowp._resolve_pdl(None, k4),
+            )
+        else:
+            lowp.quant_and_pack(
+                q4[:, :, heads],
+                k4[:, :, heads],
+                v4[:, :, heads],
+                stats,
+                out=self.send_band[g],
+            )
+
+    def _wait_output_sent(self, stream: torch.cuda.Stream) -> None:
+        if not self._output_unsent:
+            return
+        self.mesh.wait_sent(self._output_slots, stream)
+        self._output_unsent = False
+
+    def _wait_output_peer(
+        self, peer: int, g: int, stream: torch.cuda.Stream
+    ) -> None:
+        slot = self.groups + g
+        if self.mesh.wait_arrivals(slot, stream, peers=(peer,)):
+            self._output_unsent = True
+        else:
+            self.mesh.wait(slot, stream, peers=(peer,))
+
+    def _prepare_band(
+        self,
+        g: int,
+        schedule,
+        mask: torch.Tensor | None,
+        routed: bool,
+        softmax_scale: float,
+    ) -> tuple:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.cake_prepost_kernels import (
+            mixed_row_indices,
+            route_prequantized,
+        )
+
+        count = self.bands[g][1]
+        blocks = -(-self.used // 64)
+        cq, ck, cv, cqs, cks = self.cake[g].fill(
+            self.recv_band[g], self.send_band[g], self.rank
+        )
+        dev_idx = cq.device.index if cq.device.index is not None else -1
+        sizes = _static_block_sizes(self.used, dev_idx)
+        counts = None
+        if routed:
+            index, topk = route_prequantized(
+                cq.permute(0, 2, 1, 3),
+                ck.permute(0, 2, 1, 3),
+                cks,
+                self.used,
+                schedule.n_q,
+                schedule.n_k,
+                schedule.sparsity,
+                softmax_scale,
+            )
+            if mask is not None:
+                index, counts = mixed_row_indices(index, mask, blocks)
+                topk = blocks
+        else:
+            index = _static_dense_indices(1, count, blocks, dev_idx)
+            topk = blocks
+        return (cq, ck, cv, cqs, cks, index, topk, sizes, counts)
+
+    def _attend(
+        self, prepared: tuple, v_scale: torch.Tensor, softmax_scale: float
+    ) -> torch.Tensor:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+            load_bsa_attn_sm120_blk64_sage_fwd,
+        )
+
+        cq, ck, cv, cqs, cks, index, topk, sizes, counts = prepared
+        sage_fwd = load_bsa_attn_sm120_blk64_sage_fwd()
+        return sage_fwd(
+            cq,
+            ck,
+            cv,
+            cqs,
+            cks,
+            v_scale,
+            index,
+            topk,
+            block_sizes=sizes,
+            q2k_block_nums=counts,
+            softmax_scale=softmax_scale,
+            out=torch.empty_like(cq, dtype=torch.bfloat16),
+            uniform_block_count=counts is None,
+            contiguous_block_indices=False,
+            backend="cake",
+        )
+
+    def run(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        softmax_scale: float,
+        mask: torch.Tensor | None,
+        layer_enabled: bool,
+        *,
+        schedule=None,
+        routed: bool | None = None,
+    ) -> torch.Tensor:
+        from spark_rdma.integration import RowCopyBatch
+
+        if schedule is None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
+                SubBlockSparseSchedule,
+            )
+
+            schedule = SubBlockSparseSchedule.from_server_args()
+        if routed is None:
+            routed = bool(layer_enabled and self.used >= schedule.min_seq_len)
+
+        self.mesh.check()
+        # Zero trailing padding rows beyond the global live prefix before local_stats, matching sage_ulysses.py.
+        local_used = max(0, min(self.shard, self.used - self.rank * self.shard))
+        if local_used < self.shard:
+            q[local_used:].zero_()
+            k[local_used:].zero_()
+            v[local_used:].zero_()
+        q4, k4, v4 = q[None], k[None], v[None]
+        lowp = _lowp()
+        try:
+            send_stats_local, context = lowp.local_stats(
+                q4, k4, v4, rank=self.rank, world_size=self.world, used_sequence=self.used
+            )
+            if self.q_early:
+                self._post_statistics(send_stats_local)
+                self._quantize_q_bands(q4, context.q_amax)
+                self._wait_statistics()
+            else:
+                self._post_statistics(send_stats_local)
+                self._wait_statistics()
+            stats = lowp.finalize_stats(self.statistics, context, k4)
+
+            caller = torch.cuda.current_stream()
+            comm = self.comm_stream
+            send_stream = self.input_stream
+            receive_stream = self.receive_stream
+            arrive_stream = self.output_receive
+            deps = self.deps
+
+            self._wait_output_sent(caller)
+            own_tokens = []
+            per_band = band_stats(stats, self.local_heads, self.world, self.band_order)
+            for g in range(self.groups):
+                self._quantize_band(g, q4, k4, v4, per_band[g])
+                deps.link(("quant", g), caller, send_stream)
+                self.mesh.post(g, send_stream)
+                own_tokens.append(deps.signal(("own", g), send_stream))
+
+            ready_tokens = []
+            with torch.cuda.stream(receive_stream):
+                for g in range(self.groups):
+                    deps.wait(("own", g), receive_stream, own_tokens[g])
+                    self.mesh.wait(g, receive_stream)
+                    ready_tokens.append(deps.signal(("ready", g), receive_stream))
+
+            output = torch.empty(
+                (self.shard, self.heads, self.dim), device=q.device, dtype=q.dtype
+            )
+            output.record_stream(arrive_stream)
+            output_i32 = output.view(self.shard, -1).view(torch.int32)
+            row_bytes = self.heads * self.dim * output.element_size()
+
+            for g, (head_start, count) in enumerate(self.bands):
+                start = self.rank * self.local_heads + head_start
+                deps.wait(("ready", g), caller, ready_tokens[g])
+                band = self._prepare_band(g, schedule, mask, routed, softmax_scale)
+                vs = stats.v_scale_global[:, start : start + count].contiguous()
+                attn = self._attend(band, vs, softmax_scale)
+                del band
+
+                width_words = count * self.dim // 2
+                scatter_bf16_output(
+                    attn,
+                    output_i32,
+                    self.send_out_band[g],
+                    own_col=(self.rank * self.local_heads + head_start) * (self.dim // 2),
+                    own_rank=self.rank,
+                    shard=self.shard,
+                    used=self.used,
+                    width_words=width_words,
+                )
+                produced_comm = deps.signal(("computed_comm", g), caller)
+                with torch.cuda.stream(comm):
+                    deps.wait(("computed_comm", g), comm, produced_comm)
+                    self.mesh.post(self.groups + g, comm)
+                    posted = deps.signal(("posted", g), comm)
+
+                width_bytes = count * self.dim * output.element_size()
+                with torch.cuda.stream(arrive_stream):
+                    deps.wait(("posted", g), arrive_stream, posted)
+                    if g == len(self.bands) - 1:
+                        for peer in self.mesh.arrival_order:
+                            self._wait_output_peer(peer, g, arrive_stream)
+                        PeerRows(
+                            self.recv_out_band[g],
+                            output_i32,
+                            self.shard,
+                            width_words,
+                            head_start * (self.dim // 2),
+                            self.local_heads * (self.dim // 2),
+                            self.rank,
+                        ).submit()
+                    else:
+                        for peer in self.mesh.arrival_order:
+                            self._wait_output_peer(peer, g, arrive_stream)
+                            col_bytes = (
+                                (peer * self.local_heads + head_start)
+                                * self.dim
+                                * output.element_size()
+                            )
+                            RowCopyBatch(
+                                [
+                                    (
+                                        output,
+                                        col_bytes,
+                                        self.recv_outputs[peer][g],
+                                        0,
+                                        width_bytes,
+                                        self.shard,
+                                        width_bytes,
+                                        row_bytes,
+                                    )
+                                ]
+                            ).submit(arrive_stream)
+
+            for name, stream in (
+                ("output_receive", arrive_stream),
+                ("comm", comm),
+                ("send", send_stream),
+                ("receive", receive_stream),
+            ):
+                deps.link(("join", name), stream, caller)
+            self.mesh.check()
+            return output
+        except BaseException:
+            # Propagate any rank-local kernel/submission failure to peers so they do not wait forever.
+            self.mesh.fail()
+            raise
+
+
+_active: PreparedHeadPipeline | None = None
+
+
+def _serves(group: dist.ProcessGroup, shape: tuple[int, int, int], used: int) -> bool:
+    return (
+        _active is not None
+        and _active.group is group
+        and (_active.shape, _active.used) == (shape, used)
+        and _active._release.alive
+    )
+
+
+def release_unless(
+    group: dist.ProcessGroup, shape: tuple[int, int, int], used: int
+) -> int:
+    global _active
+    if _serves(group, shape, used):
+        return 0
+    if _active is not None:
+        _active.close()
+        _active = None
+    return pinned_bytes(dist.get_world_size(group), shape)
+
+
+def pipeline(
+    group: dist.ProcessGroup, shape: tuple[int, int, int], used: int
+) -> PreparedHeadPipeline:
+    global _active
+    if _serves(group, shape, used):
+        assert _active is not None
+        return _active
+    release_unless(group, shape, used)
+    _active = PreparedHeadPipeline(group, shape, used)
+    return _active
+
+
+def check_active() -> None:
+    if _active is not None and _active._release.alive:
+        _active.mesh.check()
+
+
+def forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    used: int,
+    softmax_scale: float,
+    mask: torch.Tensor | None,
+    layer_enabled: bool = True,
+    schedule=None,
+    routed: bool | None = None,
+) -> torch.Tensor:
+    global _active
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+
+    group = get_sp_group().ulysses_group
+    shape = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]))
+    inst = pipeline(group, shape, used)
+    try:
+        return inst.run(
+            q,
+            k,
+            v,
+            softmax_scale,
+            mask,
+            layer_enabled,
+            schedule=schedule,
+            routed=routed,
+        )
+    except BaseException:
+        if _active is inst:
+            _active = None
+            inst.close()
+        raise

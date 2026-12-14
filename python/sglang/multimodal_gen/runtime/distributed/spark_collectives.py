@@ -288,6 +288,14 @@ def check_transport() -> None:
     torch.cuda.current_stream().synchronize()  # the meshes' exchanges so far
     for mesh in meshes:
         mesh.check()
+    try:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline import (
+            check_active,
+        )
+
+        check_active()
+    except ImportError:
+        pass
 
 
 # Start-up host memory. On GB10 the registered host memory spark_rdma uses must
@@ -334,29 +342,43 @@ def startup_host_bytes(
     arch = server_args.pipeline_config.dit_config.arch_config
     need = 0
     if ulysses_world > 1:
-        from flashinfer.comm._ulysses_lowp import payload_spec
-
         sequence = (
             -(-int(getattr(server_args, "minimax_h3_ulysses_max_seq_len", 131072)) // _ROW_ALIGN)
             * _ROW_ALIGN
         )
         rows = -(-sequence // ulysses_world)
         heads, head_dim = int(arch.num_attention_heads), int(arch.attention_head_dim)
-        chunk = int(
-            payload_spec(
-                batch_size=1,
-                local_sequence=rows,
-                num_heads=heads,
-                head_dim=head_dim,
-                world_size=ulysses_world,
-            )["chunk_bytes"]
-        )
-        need += mesh_host_bytes(ulysses_world, chunk)  # Sage QKV payload
-        need += mesh_host_bytes(
-            ulysses_world, rows * heads * head_dim * 2 // ulysses_world
-        )  # bf16 output
-        need += mesh_host_bytes(ulysses_world, _STATS_BOUND_BYTES)  # statistics gather
-        need += mesh_progress_host_bytes()  # the meshes' one progress thread
+        head_pipeline_bytes = None
+        if ulysses_world in _SUPPORTED_WORLDS and heads % ulysses_world == 0 and head_dim == 128:
+            try:
+                from spark_rdma import SlottedMesh  # noqa: F401
+                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline import (
+                    pinned_bytes,
+                )
+
+                head_pipeline_bytes = pinned_bytes(ulysses_world, (rows, heads, head_dim))
+            except ImportError:
+                head_pipeline_bytes = None
+        if head_pipeline_bytes is not None:
+            need += head_pipeline_bytes
+        else:
+            from flashinfer.comm._ulysses_lowp import payload_spec
+
+            chunk = int(
+                payload_spec(
+                    batch_size=1,
+                    local_sequence=rows,
+                    num_heads=heads,
+                    head_dim=head_dim,
+                    world_size=ulysses_world,
+                )["chunk_bytes"]
+            )
+            need += mesh_host_bytes(ulysses_world, chunk)  # Sage QKV payload
+            need += mesh_host_bytes(
+                ulysses_world, rows * heads * head_dim * 2 // ulysses_world
+            )  # bf16 output
+            need += mesh_host_bytes(ulysses_world, _STATS_BOUND_BYTES)  # statistics gather
+            need += mesh_progress_host_bytes()  # the meshes' one progress thread
     by_ranks: dict[tuple[int, ...], list] = {}
     for ranks, sizes in gathers:
         if len(ranks) > 1:
