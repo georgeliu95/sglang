@@ -307,6 +307,7 @@ def _try_head_pipeline_forward(
     transport,
     qknorm_rope=None,
     return_token_fp8: bool = False,
+    partition=None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     if (
         transport is not None
@@ -339,6 +340,7 @@ def _try_head_pipeline_forward(
         routed=not run_dense,
         qknorm_rope=qknorm_rope,
         return_token_fp8=return_token_fp8,
+        partition=partition,
     )
     logger.info_once(
         "MiniMax H3 prepared Sage QKV + GB10 BF16 head-group RDMA overlap (%s) active",
@@ -376,40 +378,47 @@ def prepared_subblock_sage_attention_forward(
         or not impl._step_enabled()
         or max_seqlen < impl.schedule.min_seq_len
     )
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+        active_row_partition,
+    )
+
+    row_partition = active_row_partition()
+    non_uniform = row_partition is not None and not row_partition.uniform()
     if run_dense:
         dense_impl = getattr(impl, "dense_impl", None)
         if not getattr(dense_impl, "quantize_before_a2a", False):
             return None
-        from sglang.multimodal_gen.runtime.layers.attention.backends.prepared_sage_attn import (
-            _load_prepared_dense_sage_kernel,
-            prepared_dense_sage_attention_forward,
-        )
+        if not non_uniform:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.prepared_sage_attn import (
+                _load_prepared_dense_sage_kernel,
+                prepared_dense_sage_attention_forward,
+            )
 
-        # Keep dense collective selection identical whether qknorm_rope is fused or not:
-        # if prepared_dense_sage_attention_forward's kernel is installed, decline before
-        # touching q/k/v so every rank enters the same dense collective.
-        if qknorm_rope is not None:
-            try:
-                _load_prepared_dense_sage_kernel()
-            except ImportError:
-                pass
+            # Keep dense collective selection identical whether qknorm_rope is fused or not:
+            # if prepared_dense_sage_attention_forward's kernel is installed, decline before
+            # touching q/k/v so every rank enters the same dense collective.
+            if qknorm_rope is not None:
+                try:
+                    _load_prepared_dense_sage_kernel()
+                except ImportError:
+                    pass
+                else:
+                    return None
             else:
-                return None
-        else:
-            try:
-                return prepared_dense_sage_attention_forward(
-                    query,
-                    key,
-                    value,
-                    impl=dense_impl,
-                    cu_seqlens_host=cu_seqlens_host,
-                    max_seqlen=max_seqlen,
-                    ulysses_active=ulysses_active,
-                    ring_active=ring_active,
-                    transport=transport,
-                )
-            except ImportError:
-                pass
+                try:
+                    return prepared_dense_sage_attention_forward(
+                        query,
+                        key,
+                        value,
+                        impl=dense_impl,
+                        cu_seqlens_host=cu_seqlens_host,
+                        max_seqlen=max_seqlen,
+                        ulysses_active=ulysses_active,
+                        ring_active=ring_active,
+                        transport=transport,
+                    )
+                except ImportError:
+                    pass
     from sglang.multimodal_gen.runtime.distributed import sage_ulysses
     from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
         resolve_prepared_sage_route,
@@ -424,15 +433,24 @@ def prepared_subblock_sage_attention_forward(
         ulysses_active=ulysses_active,
         ring_active=ring_active,
         transport=transport,
+        total_rows=row_partition.total if row_partition is not None else None,
     )
     if not decision.enabled:
+        if non_uniform:
+            raise ValueError(
+                f"non-uniform RowPartition requires GB10 head-group RDMA pipeline: {decision.reason}"
+            )
         logger.info_once(
             f"Prepared Sage QKV declined before exchange: {decision.reason}"
         )
         return None
     used = cu_seqlens_host[1]
     blocks = (used + BLOCK - 1) // BLOCK
-    world = cu_seqlens_host[2] // query.shape[0]
+    world = (
+        row_partition.world
+        if row_partition is not None
+        else cu_seqlens_host[2] // query.shape[0]
+    )
     if not run_dense:
         if (query.shape[1] // world) * blocks * blocks > 2**29:
             logger.info_once(
@@ -459,9 +477,14 @@ def prepared_subblock_sage_attention_forward(
         transport=transport,
         qknorm_rope=qknorm_rope,
         return_token_fp8=return_token_fp8,
+        partition=row_partition,
     )
     if pipelined is not None:
         return pipelined
+    if non_uniform:
+        raise ValueError(
+            "non-uniform MiniMax-H3 RowPartition is only supported on the GB10 head-group RDMA pipeline"
+        )
     if qknorm_rope is not None:
         return None
     attention = partial(

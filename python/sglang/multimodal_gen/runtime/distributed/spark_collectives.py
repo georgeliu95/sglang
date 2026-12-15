@@ -355,8 +355,14 @@ def startup_host_bytes(
                 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline import (
                     pinned_bytes,
                 )
+                from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+                    capacity_for,
+                )
 
-                head_pipeline_bytes = pinned_bytes(ulysses_world, (rows, heads, head_dim))
+                cap_rows = capacity_for(sequence, ulysses_world)
+                head_pipeline_bytes = pinned_bytes(
+                    ulysses_world, (cap_rows, heads, head_dim)
+                )
             except ImportError:
                 head_pipeline_bytes = None
         if head_pipeline_bytes is not None:
@@ -408,9 +414,17 @@ def reserve_host_memory(server_args, sp, decode) -> int:
     sequence = (
         -(-int(getattr(server_args, "minimax_h3_ulysses_max_seq_len", 131072)) // _ROW_ALIGN) * _ROW_ALIGN
     )
-    logits = (
-        -(-sequence // max(sp.world_size, 1)) * columns * 4
-    )  # fp32 rows of this rank
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+        capacity_for,
+    )
+
+    sp_world = max(sp.world_size, 1)
+    logits_rows = (
+        capacity_for(sequence, sp_world)
+        if sp_world in _SUPPORTED_WORLDS
+        else -(-sequence // sp_world)
+    )
+    logits = logits_rows * columns * 4  # fp32 rows of this rank
     need = startup_host_bytes(
         server_args,
         get_ulysses_parallel_world_size(),

@@ -160,6 +160,35 @@ def _patch_cache_dit_similarity():
             mean_diff = (t1 - t2).abs().mean()
             mean_t1 = t1.abs().mean()
 
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+            active_row_partition,
+        )
+
+        row_partition = active_row_partition()
+        if row_partition is not None and not row_partition.uniform():
+            if condition_thresh > 0:
+                condition = token_diff > condition_thresh
+                if condition.sum() > 0:
+                    condition = condition.unsqueeze(-1).expand_as(raw_diff)
+                    sum_diff = raw_diff[condition].sum(dtype=torch.float32)
+                    sum_t1 = t1[condition].abs().sum(dtype=torch.float32)
+                else:
+                    sum_diff = (t1 - t2).abs().sum(dtype=torch.float32)
+                    sum_t1 = t1.abs().sum(dtype=torch.float32)
+            else:
+                sum_diff = (t1 - t2).abs().sum(dtype=torch.float32)
+                sum_t1 = t1.abs().sum(dtype=torch.float32)
+            cpu_group = _host_similarity_group(target_group)
+            if cpu_group is not None:
+                values = torch.stack([sum_diff, sum_t1]).cpu()
+                dist.all_reduce(values, op=dist.ReduceOp.SUM, group=cpu_group)
+            else:
+                values = torch.stack([sum_diff, sum_t1])
+                dist.all_reduce(values, op=dist.ReduceOp.SUM, group=target_group)
+            diff = (values[0] / values[1]).item()
+            self.add_residual_diff(diff)
+            return diff < threshold
+
         cpu_group = _host_similarity_group(target_group)
         if cpu_group is not None:
             # SGLANG_H3_NCCL_FREE: the decision is read on the host anyway, so the

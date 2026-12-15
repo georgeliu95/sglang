@@ -320,6 +320,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "refiner_packed_seq_params",
         # pi-H3 DWD: also return the generated video rows' pixel-head features
         "return_dwd_features",
+        "row_partition",
     }
 )
 
@@ -1523,6 +1524,17 @@ def _minimax_h3_attention_core_impl(
                 "GB10 8-GPU delivery profile: prepared Sage QKV route declined"
             )
 
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+        active_row_partition,
+    )
+
+    active_part = active_row_partition()
+    if active_part is not None and not active_part.uniform():
+        raise ValueError(
+            "non-uniform MiniMax-H3 RowPartition requires the GB10 head-group RDMA pipeline "
+            "(equal-size Ulysses collectives cannot run with uneven shards)"
+        )
+
     if (
         ulysses_active
         and not ring_active
@@ -2097,17 +2109,30 @@ class MiniMaxH3Attention(nn.Module):
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
         ):
+            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+                active_row_partition,
+            )
+
             ulysses_ws, ulysses_rank = get_ulysses_ctx()
             _minimax_h3_bind_attention_backend(self, x.dtype)
+            active_part = active_row_partition()
+            if active_part is not None:
+                rows_match = (
+                    active_part.world == ulysses_ws
+                    and active_part.total == cu_seqlens_host[2]
+                    and active_part.rows(ulysses_rank) == total
+                )
+                row_start = active_part.start(ulysses_rank) if rows_match else 0
+            else:
+                rows_match = total * ulysses_ws == cu_seqlens_host[2]
+                row_start = ulysses_rank * total
             if (
                 self._attention_backend_enum
                 is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
                 and self._attention_impl.schedule.quantize_before_a2a
-                and total * ulysses_ws == cu_seqlens_host[2]
+                and rows_match
             ):
-                local_used = max(
-                    0, min(total, cu_seqlens_host[1] - ulysses_rank * total)
-                )
+                local_used = max(0, min(total, cu_seqlens_host[1] - row_start))
                 fused_qkv = _qkv_v_amax_token_fp8(
                     self.qkv_proj,
                     x_prequant,
@@ -4017,6 +4042,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         img_position_ids: torch.Tensor,
         *,
         device: torch.device,
+        row_partition=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build request-static RoPE inputs for this rank's row shard.
 
@@ -4035,15 +4061,28 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         ulysses_ws, ulysses_rank = get_ulysses_ctx()
         ring_ws, ring_rank = get_ring_ctx()
         sp_ws = ulysses_ws * ring_ws
-        if seq_len % sp_ws:
-            raise ValueError(
-                f"packed seq_len {seq_len} not divisible by the combined "
-                f"sequence-parallel world size {sp_ws} "
-                f"(ulysses={ulysses_ws} x ring={ring_ws})"
-            )
-        local_seq_len = seq_len // sp_ws
-        ring_chunk_len = local_seq_len * ulysses_ws
-        row_start = ring_rank * ring_chunk_len + ulysses_rank * local_seq_len
+        if row_partition is not None and sp_ws > 1:
+            if ring_ws > 1 and not row_partition.uniform():
+                raise ValueError(
+                    "non-uniform RowPartition does not support ring parallelism"
+                )
+            if row_partition.total != seq_len or row_partition.world != ulysses_ws:
+                raise ValueError(
+                    f"row_partition ({row_partition.world}, total={row_partition.total}) "
+                    f"mismatches seq_len={seq_len}, ulysses={ulysses_ws}"
+                )
+            row_start = row_partition.start(ulysses_rank)
+            local_seq_len = row_partition.rows(ulysses_rank)
+        else:
+            if seq_len % sp_ws:
+                raise ValueError(
+                    f"packed seq_len {seq_len} not divisible by the combined "
+                    f"sequence-parallel world size {sp_ws} "
+                    f"(ulysses={ulysses_ws} x ring={ring_ws})"
+                )
+            local_seq_len = seq_len // sp_ws
+            ring_chunk_len = local_seq_len * ulysses_ws
+            row_start = ring_rank * ring_chunk_len + ulysses_rank * local_seq_len
         rope_freqs = self.rope(
             img_position_ids[:, row_start : row_start + local_seq_len]
         ).to(device)
@@ -4352,14 +4391,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         ulysses_ws, ulysses_rank = get_ulysses_ctx()
         ring_ws, ring_rank = get_ring_ctx()
         sp_ws = ulysses_ws * ring_ws
+        row_partition = kwargs.get("row_partition")
         local_seq_len = seq_len
         if sp_ws > 1:
-            if seq_len % sp_ws:
-                raise ValueError(
-                    f"packed seq_len {seq_len} not divisible by the combined "
-                    f"sequence-parallel world size {sp_ws} "
-                    f"(ulysses={ulysses_ws} x ring={ring_ws})"
-                )
             local_heads = self.num_attention_heads // get_tp_world_size()
             if local_heads % ulysses_ws:
                 raise ValueError(
@@ -4367,10 +4401,33 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     f"world size {ulysses_ws} (total heads="
                     f"{self.num_attention_heads}, TP={get_tp_world_size()})"
                 )
-            local_seq_len = seq_len // sp_ws
-        ring_chunk_len = local_seq_len * ulysses_ws
-        row_start = ring_rank * ring_chunk_len + ulysses_rank * local_seq_len
-        row_stop = row_start + local_seq_len
+            if row_partition is not None:
+                if ring_ws > 1 and not row_partition.uniform():
+                    raise ValueError(
+                        "non-uniform RowPartition does not support ring parallelism"
+                    )
+                if row_partition.total != seq_len or row_partition.world != ulysses_ws:
+                    raise ValueError(
+                        f"row_partition ({row_partition.world}, total={row_partition.total}) "
+                        f"mismatches seq_len={seq_len}, ulysses={ulysses_ws}"
+                    )
+                row_start = row_partition.start(ulysses_rank)
+                row_stop = row_partition.stop(ulysses_rank)
+                local_seq_len = row_stop - row_start
+            else:
+                if seq_len % sp_ws:
+                    raise ValueError(
+                        f"packed seq_len {seq_len} not divisible by the combined "
+                        f"sequence-parallel world size {sp_ws} "
+                        f"(ulysses={ulysses_ws} x ring={ring_ws})"
+                    )
+                local_seq_len = seq_len // sp_ws
+                ring_chunk_len = local_seq_len * ulysses_ws
+                row_start = ring_rank * ring_chunk_len + ulysses_rank * local_seq_len
+                row_stop = row_start + local_seq_len
+        else:
+            row_start = 0
+            row_stop = seq_len
 
         # RoPE and latent projections are row-local before Ulysses exchanges
         # sequence for heads inside attention. Serving normally prepares the
@@ -4512,21 +4569,26 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 if all(type(block) is MiniMaxH3DiTBlock for block in stack)
                 else None
             )
+            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+                use_row_partition,
+            )
+
             try:
-                for block in self.blocks:
-                    hidden = block(
-                        hidden,
-                        adaln_input=adaln_input,
-                        combined_indices=block_combined,
-                        rope_cache=rope_cache,
-                        cu_seqlens=cu_seqlens,
-                        cu_seqlens_host=cu_seqlens_host,
-                        max_seqlen=max_seqlen,
-                        subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
-                        ulysses_active=ulysses_ws > 1,
-                        ring_active=ring_ws > 1,
-                        block_adaln_params=block_adaln_params,
-                    )
+                with use_row_partition(row_partition):
+                    for block in self.blocks:
+                        hidden = block(
+                            hidden,
+                            adaln_input=adaln_input,
+                            combined_indices=block_combined,
+                            rope_cache=rope_cache,
+                            cu_seqlens=cu_seqlens,
+                            cu_seqlens_host=cu_seqlens_host,
+                            max_seqlen=max_seqlen,
+                            subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                            ulysses_active=ulysses_ws > 1,
+                            ring_active=ring_ws > 1,
+                            block_adaln_params=block_adaln_params,
+                        )
             finally:
                 self._chain_slot.chain = None
             if spectrum_on:
@@ -4588,10 +4650,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
 
             video_width = video_logits.shape[-1]
             rows = torch.cat((video_logits, audio_logits), dim=-1)
-            if nccl_free():
-                logits = spark_all_gather(get_sp_group(), rows)
+            capacity_gather = row_partition is not None and (
+                not row_partition.uniform() or local_seq_len != row_partition.capacity
+            )
+            if capacity_gather:
+                padded = rows.new_empty((row_partition.capacity, rows.shape[-1]))
+                padded[:local_seq_len].copy_(rows)
+                gather_in = padded
             else:
-                logits = get_sp_group().all_gather(rows, dim=0)
+                gather_in = rows
+            if nccl_free():
+                logits = spark_all_gather(get_sp_group(), gather_in)
+            else:
+                logits = get_sp_group().all_gather(gather_in, dim=0)
             video_logits, audio_logits = logits.split(
                 (video_width, logits.shape[-1] - video_width), dim=-1
             )
@@ -4600,9 +4671,26 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # contract), but defer TP column gathers until after dead text/padding
         # rows have been removed. For hybrid TP+Ulysses, the preceding SP row
         # gather also carries only the TP-local output width.
-        video_logits = video_logits.index_select(0, infer_out_pos.to(device))
+        out_video_pos = infer_out_pos.to(device)
+        out_audio_pos = audio_pos.to(device) if self.arch.audio_enabled else None
+        if (
+            sp_ws > 1
+            and row_partition is not None
+            and (not row_partition.uniform() or local_seq_len != row_partition.capacity)
+        ):
+            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+                logical_to_capacity_positions,
+            )
+
+            out_video_pos = logical_to_capacity_positions(out_video_pos, row_partition)
+            if out_audio_pos is not None:
+                out_audio_pos = logical_to_capacity_positions(
+                    out_audio_pos, row_partition
+                )
+        video_logits = video_logits.index_select(0, out_video_pos)
         if self.arch.audio_enabled:
-            audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+            assert out_audio_pos is not None
+            audio_logits = audio_logits.index_select(0, out_audio_pos)
         else:
             # No audio rows (checked above) and no audio head.
             audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))

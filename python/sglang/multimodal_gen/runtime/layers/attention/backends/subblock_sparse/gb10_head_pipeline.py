@@ -19,9 +19,18 @@ from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
     try_qknorm_rope_sage_pack_module,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline_kernels import (
+    AlignedV2GStats,
     CakeOperands,
     PeerRows,
+    finalize_aligned_stats,
+    local_aligned_stats,
+    quant_and_pack_strided,
+    quant_kv_pack_strided,
+    quant_q_pack_strided,
     scatter_bf16_output,
+)
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+    RowPartition,
 )
 
 if TYPE_CHECKING:
@@ -79,6 +88,16 @@ def band_stats(
         name: getattr(stats, name).index_select(1, idx).contiguous()
         for name in _STAT_FIELDS
     }
+    if isinstance(stats, AlignedV2GStats):
+        return [
+            AlignedV2GStats(
+                **{
+                    name: tensor[:, g * world : (g + 1) * world].contiguous()
+                    for name, tensor in reordered.items()
+                }
+            )
+            for g in range(local_heads)
+        ]
     return [
         dataclasses.replace(
             stats,
@@ -149,20 +168,42 @@ class PreparedHeadPipeline:
         used: int,
         *,
         port: int = _DEFAULT_PORT,
+        partition: RowPartition | None = None,
     ) -> None:
         from spark_rdma import SlottedMesh
         from spark_rdma.integration import StreamDeps
 
         self.group = group
-        self.shape = shape
         self.used = used
         self.world = dist.get_world_size(group)
         self.rank = dist.get_rank(group)
-        self.shard, self.heads, self.dim = shape
+        raw_rows, self.heads, self.dim = shape
         if self.world not in _SUPPORTED_WORLDS or self.heads % self.world != 0:
             raise ValueError("GB10 head pipeline needs equally sharded heads on 2, 4 or 8 ranks")
         if self.dim != 128:
             raise ValueError("GB10 head pipeline requires head dimension 128")
+
+        if partition is not None:
+            if partition.world != self.world:
+                raise ValueError(f"RowPartition world {partition.world} != {self.world}")
+            partition.validate_used(used)
+            self.partition: RowPartition | None = partition
+            self.capacity = partition.capacity
+            self.local_rows = partition.rows(self.rank)
+            self._max_rows = max(partition.counts)
+            self._row_start = partition.start(self.rank)
+            self._total_rows = partition.total
+            offsets_tuple = partition.offsets
+        else:
+            self.partition = None
+            self.capacity = raw_rows
+            self.local_rows = raw_rows
+            self._max_rows = raw_rows
+            self._row_start = self.rank * raw_rows
+            self._total_rows = self.world * raw_rows
+            offsets_tuple = tuple(r * raw_rows for r in range(self.world + 1))
+        self.shard = self.capacity
+        self.shape = (self.capacity, self.heads, self.dim)
 
         self.local_heads = self.heads // self.world
         self.groups = self.local_heads
@@ -170,11 +211,22 @@ class PreparedHeadPipeline:
         self.stats_slot = 2 * self.groups
         self._output_slots = list(range(self.groups, 2 * self.groups))
         self._output_unsent = False
+        self._timing_enabled = False
+        self._timing_every = 4
+        self._timing_call = 0
+        self._prev_end_event: torch.cuda.Event | None = None
+        self._timing_pairs: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
 
         device = torch.device("cuda", torch.cuda.current_device())
         self.device = device
+        self._offsets_dev = torch.tensor(offsets_tuple, dtype=torch.int32, device=device)
         self.statistics = torch.empty(
             (self.world * self.heads * (6 * self.dim + 2),),
+            dtype=torch.float32,
+            device=device,
+        )
+        self._send_stats_buf = torch.zeros(
+            (self.heads * (6 * self.dim + 2),),
             dtype=torch.float32,
             device=device,
         )
@@ -198,7 +250,13 @@ class PreparedHeadPipeline:
         ]
         self.deps = StreamDeps(keys, mode=_deps_mode(), device=device)
         self.cake = [
-            CakeOperands(self.world, self.shard, count, used, device)
+            CakeOperands(
+                self.world,
+                partition if partition is not None else raw_rows,
+                count,
+                used,
+                device,
+            )
             for _, count in self.bands
         ]
         blocks = -(-used // 64)
@@ -229,20 +287,20 @@ class PreparedHeadPipeline:
             for _ in range(num_attn_slots)
         ]
         lowp = _lowp()
-        self.q_early = self.shard % lowp.Q_GROUP == 0
+        self.q_early = self.local_rows % lowp.Q_GROUP == 0
         self.q_early_bands = min(_Q_EARLY_BANDS, len(self.bands))
         if self.q_early:
             self.q_scale_offset = int(
                 lowp.payload_spec(
                     batch_size=1,
-                    local_sequence=self.shard,
+                    local_sequence=self.local_rows,
                     num_heads=self.world,
                     head_dim=self.dim,
                     world_size=self.world,
                 )["q_scale_offset"]
             )
 
-        specs = slot_specs(self.world, shape)
+        specs = slot_specs(self.world, self.shape)
         self.mesh = SlottedMesh(
             group,
             specs,
@@ -300,13 +358,13 @@ class PreparedHeadPipeline:
             for band in self.recv_out_band
         ) and self._recv_out_peer_stride_bytes % 16 == 0
         self._own_out = torch.empty(
-            (self.shard, self.local_heads, self.dim),
+            (self.capacity, self.local_heads, self.dim),
             dtype=torch.bfloat16,
             device=device,
         )
-        self._own_out_i32 = self._own_out.view(self.shard, -1).view(torch.int32)
+        self._own_out_i32 = self._own_out.view(self.capacity, -1).view(torch.int32)
         self._k_partial = torch.empty(
-            (self.heads, chunk_count(self.shard), self.dim),
+            (self.heads, chunk_count(self.local_rows), self.dim),
             dtype=torch.float32,
             device=device,
         )
@@ -336,13 +394,94 @@ class PreparedHeadPipeline:
             dtype=torch.float32,
             device=device,
         )
+        self._use_strided_pack = self.partition is not None and not (
+            self.partition.uniform() and self.local_rows == self.capacity
+        )
+        if self.partition is not None:
+            self._verify_partition_agreement(self.partition)
         LOGGER.info(
-            "GB10 head-group RDMA pipeline active rank=%s world=%s bands=%s O=bf16 pinned_bytes=%s",
+            "GB10 head-group RDMA pipeline active rank=%s world=%s bands=%s rows=%s cap=%s O=bf16 pinned_bytes=%s",
             self.rank,
             self.world,
             self.groups,
-            pinned_bytes(self.world, shape),
+            self.local_rows,
+            self.capacity,
+            pinned_bytes(self.world, self.shape),
         )
+
+    def _verify_partition_agreement(self, partition: RowPartition) -> None:
+        gathered: list[tuple[int, ...] | None] = [None] * self.world
+        dist.all_gather_object(gathered, partition.offsets, group=self.group)
+        if any(offsets != partition.offsets for offsets in gathered):
+            raise ValueError(
+                f"RowPartition offsets disagree across ranks: {gathered}"
+            )
+
+    def set_partition(self, partition: RowPartition) -> None:
+        """Switch to a new RowPartition sharing the same capacity without rebuilding RDMA QPs."""
+        if partition.world != self.world:
+            raise ValueError(f"RowPartition world {partition.world} != {self.world}")
+        if partition.capacity != self.capacity:
+            raise ValueError(
+                f"RowPartition capacity {partition.capacity} != pipeline capacity {self.capacity}"
+            )
+        partition.validate_used(self.used)
+        if partition == self.partition:
+            return
+        self._verify_partition_agreement(partition)
+        self._wait_output_sent(torch.cuda.current_stream(self.device))
+        self.partition = partition
+        self.local_rows = partition.rows(self.rank)
+        self._max_rows = max(partition.counts)
+        self._row_start = partition.start(self.rank)
+        self._total_rows = partition.total
+        self._offsets_dev = partition.offsets_tensor(device=self.device, dtype=torch.int32)
+        need_chunks = chunk_count(self.local_rows)
+        if self._k_partial.shape[1] != need_chunks:
+            self._k_partial = torch.empty(
+                (self.heads, need_chunks, self.dim),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            self._v_partial = torch.empty_like(self._k_partial)
+        self._use_strided_pack = not (
+            partition.uniform() and self.local_rows == self.capacity
+        )
+        lowp = _lowp()
+        self.q_early = self.local_rows % lowp.Q_GROUP == 0
+        if self.q_early and not self._use_strided_pack:
+            self.q_scale_offset = int(
+                lowp.payload_spec(
+                    batch_size=1,
+                    local_sequence=self.local_rows,
+                    num_heads=self.world,
+                    head_dim=self.dim,
+                    world_size=self.world,
+                )["q_scale_offset"]
+            )
+        for c in self.cake:
+            c.set_partition(partition)
+        torch.cuda.current_stream(self.device).synchronize()
+
+    def begin_request_timing(self, *, sample_every: int = 4) -> None:
+        self._timing_enabled = True
+        self._timing_every = max(1, int(sample_every))
+        self._timing_call = 0
+        self._prev_end_event = None
+        self._timing_pairs.clear()
+
+    def note_step_boundary(self) -> None:
+        self._prev_end_event = None
+
+    def finish_request_timing(self) -> list[float]:
+        self._timing_enabled = False
+        self._prev_end_event = None
+        pairs = self._timing_pairs
+        self._timing_pairs = []
+        if not pairs:
+            return []
+        torch.cuda.synchronize(self.device)
+        return [float(start.elapsed_time(end)) for start, end in pairs]
 
     def close(self) -> None:
         if self._release.alive and self._output_unsent:
@@ -368,9 +507,18 @@ class PreparedHeadPipeline:
             gathered[peer].copy_(self.recv_stats[peer])
 
     def _quantize_q_bands(self, q4: torch.Tensor, q_amax: torch.Tensor) -> None:
+        q_bands = q_amax.index_select(1, self.band_order)
+        if self._use_strided_pack:
+            for g, (start, _) in enumerate(self.bands[: self.q_early_bands]):
+                quant_q_pack_strided(
+                    q4[:, :, slice(start, None, self.local_heads)],
+                    q_bands[:, g * self.world : (g + 1) * self.world],
+                    self.send_band[g],
+                    self.world,
+                )
+            return
         lowp = _lowp()
         module, pdl = lowp.get_ulysses_lowp_module(), lowp._resolve_pdl(None, q4)
-        q_bands = q_amax.index_select(1, self.band_order)
         for g, (start, _) in enumerate(self.bands[: self.q_early_bands]):
             out = self.send_band[g]
             out[:, self.q_scale_offset :].zero_()
@@ -386,8 +534,29 @@ class PreparedHeadPipeline:
     def _quantize_band(
         self, g: int, q4: torch.Tensor, k4: torch.Tensor, v4: torch.Tensor, stats
     ) -> None:
-        lowp = _lowp()
         heads = slice(self.bands[g][0], None, self.local_heads)
+        if self._use_strided_pack:
+            if self.q_early and g < self.q_early_bands:
+                quant_kv_pack_strided(
+                    k4[:, :, heads],
+                    v4[:, :, heads],
+                    stats.k_mean_global,
+                    stats.k_amax_final,
+                    stats.v_scale_global,
+                    self.send_band[g],
+                    self.world,
+                )
+            else:
+                quant_and_pack_strided(
+                    q4[:, :, heads],
+                    k4[:, :, heads],
+                    v4[:, :, heads],
+                    stats,
+                    self.send_band[g],
+                    self.world,
+                )
+            return
+        lowp = _lowp()
         if self.q_early and g < self.q_early_bands:
             lowp.get_ulysses_lowp_module().ulysses_lowp_quant_kv_int8_fp8_pack(
                 k4[:, :, heads],
@@ -463,21 +632,40 @@ class PreparedHeadPipeline:
                 slot = self._attn_slot(g)
                 pq = self._pool_q[slot]
                 pk = self._pool_k[slot]
-                cuda_mod.wire_to_cake_pool(
-                    self.recv_band[g],
-                    self.send_band[g],
-                    cake.q.view(torch.uint8),
-                    cake.k.view(torch.uint8),
-                    cake.v.view(torch.uint8),
-                    cake.q_scale,
-                    cake.k_scale,
-                    pq,
-                    pk,
-                    self.shard,
-                    self.used,
-                    self.rank,
-                    softmax_scale * 1.4426950408889634,
-                )
+                if self._use_strided_pack:
+                    cuda_mod.wire_to_cake_pool_partition(
+                        self.recv_band[g],
+                        self.send_band[g],
+                        cake.q.view(torch.uint8),
+                        cake.k.view(torch.uint8),
+                        cake.v.view(torch.uint8),
+                        cake.q_scale,
+                        cake.k_scale,
+                        pq,
+                        pk,
+                        self._offsets_dev,
+                        self.capacity,
+                        self._total_rows,
+                        self.used,
+                        self.rank,
+                        softmax_scale * 1.4426950408889634,
+                    )
+                else:
+                    cuda_mod.wire_to_cake_pool(
+                        self.recv_band[g],
+                        self.send_band[g],
+                        cake.q.view(torch.uint8),
+                        cake.k.view(torch.uint8),
+                        cake.v.view(torch.uint8),
+                        cake.q_scale,
+                        cake.k_scale,
+                        pq,
+                        pk,
+                        self.capacity,
+                        self.used,
+                        self.rank,
+                        softmax_scale * 1.4426950408889634,
+                    )
                 cq, ck, cv, cqs, cks = (
                     cake.q,
                     cake.k,
@@ -507,18 +695,34 @@ class PreparedHeadPipeline:
                     index, counts = mixed_row_indices(index, mask, blocks)
                     topk = blocks
                 return (cq, ck, cv, cqs, cks, index, topk, sizes, counts)
-            cuda_mod.wire_to_cake(
-                self.recv_band[g],
-                self.send_band[g],
-                cake.q.view(torch.uint8),
-                cake.k.view(torch.uint8),
-                cake.v.view(torch.uint8),
-                cake.q_scale,
-                cake.k_scale,
-                self.shard,
-                self.used,
-                self.rank,
-            )
+            if self._use_strided_pack:
+                cuda_mod.wire_to_cake_partition(
+                    self.recv_band[g],
+                    self.send_band[g],
+                    cake.q.view(torch.uint8),
+                    cake.k.view(torch.uint8),
+                    cake.v.view(torch.uint8),
+                    cake.q_scale,
+                    cake.k_scale,
+                    self._offsets_dev,
+                    self.capacity,
+                    self._total_rows,
+                    self.used,
+                    self.rank,
+                )
+            else:
+                cuda_mod.wire_to_cake(
+                    self.recv_band[g],
+                    self.send_band[g],
+                    cake.q.view(torch.uint8),
+                    cake.k.view(torch.uint8),
+                    cake.v.view(torch.uint8),
+                    cake.q_scale,
+                    cake.k_scale,
+                    self.capacity,
+                    self.used,
+                    self.rank,
+                )
             cq, ck, cv, cqs, cks = (
                 cake.q,
                 cake.k,
@@ -612,6 +816,10 @@ class PreparedHeadPipeline:
             routed = bool(layer_enabled and self.used >= schedule.min_seq_len)
 
         self.mesh.check()
+        if int(q.shape[0]) != self.local_rows:
+            raise ValueError(
+                f"q rows {int(q.shape[0])} != partition local_rows {self.local_rows}"
+            )
         fused_mod = None
         if qknorm_rope is not None and can_use_qknorm_rope_sage_pack(
             q,
@@ -654,6 +862,12 @@ class PreparedHeadPipeline:
         )
 
         caller = torch.cuda.current_stream()
+        if self._timing_enabled and self._prev_end_event is not None:
+            start_ev = torch.cuda.Event(enable_timing=True)
+            start_ev.record(caller)
+            self._timing_pairs.append((self._prev_end_event, start_ev))
+            self._prev_end_event = None
+
         comm = self.comm_stream
         send_stream = self.input_stream
         receive_stream = self.receive_stream
@@ -691,114 +905,225 @@ class PreparedHeadPipeline:
                     and v_partials.shape[0] > 0
                     and v_partials.shape[1] == self.heads * self.dim
                 )
-                if use_ext_v_partials:
-                    assert v_partials is not None
-                    mod.kv_stats_from_v_partials_and_q_boundary(
+                if self._use_strided_pack:
+                    if use_ext_v_partials:
+                        assert v_partials is not None
+                        mod.kv_stats_from_v_partials_and_q_boundary_partition(
+                            q,
+                            k,
+                            v,
+                            qknorm_rope.q_weight,
+                            qknorm_rope.k_weight,
+                            qknorm_rope.cos_sin_cache,
+                            qknorm_rope.positions,
+                            self._send_band_ptrs,
+                            self._k_partial,
+                            v_partials,
+                            self._send_stats_local,
+                            self.rank,
+                            self.world,
+                            self.used,
+                            self._row_start,
+                            self.capacity,
+                            qknorm_rope.eps,
+                        )
+                    else:
+                        mod.kv_stats_and_q_boundary_partition(
+                            q,
+                            k,
+                            v,
+                            qknorm_rope.q_weight,
+                            qknorm_rope.k_weight,
+                            qknorm_rope.cos_sin_cache,
+                            qknorm_rope.positions,
+                            self._send_band_ptrs,
+                            self._k_partial,
+                            self._v_partial,
+                            self._send_stats_local,
+                            self.rank,
+                            self.world,
+                            self.used,
+                            self._row_start,
+                            self.capacity,
+                            qknorm_rope.eps,
+                        )
+                    self._post_statistics(self._send_stats_local)
+                    mod.q_interior_pack_partition(
                         q,
-                        k,
-                        v,
                         qknorm_rope.q_weight,
-                        qknorm_rope.k_weight,
                         qknorm_rope.cos_sin_cache,
                         qknorm_rope.positions,
                         self._send_band_ptrs,
-                        self._k_partial,
-                        v_partials,
-                        self._send_stats_local,
                         self.rank,
                         self.world,
                         self.used,
+                        self._row_start,
+                        self.capacity,
                         qknorm_rope.eps,
+                    )
+                    self._wait_statistics()
+                    mod.finalize_and_pack_q_boundary_partition(
+                        self.statistics,
+                        q,
+                        self._send_band_ptrs,
+                        self._k_mean_global,
+                        self._v_scale_global,
+                        self._q_boundary_final,
+                        self._k_boundary_final,
+                        self._offsets_dev,
+                        self.rank,
+                        self.world,
+                        self.used,
+                        self._row_start,
+                        self.capacity,
                     )
                 else:
-                    mod.kv_stats_and_q_boundary(
+                    if use_ext_v_partials:
+                        assert v_partials is not None
+                        mod.kv_stats_from_v_partials_and_q_boundary(
+                            q,
+                            k,
+                            v,
+                            qknorm_rope.q_weight,
+                            qknorm_rope.k_weight,
+                            qknorm_rope.cos_sin_cache,
+                            qknorm_rope.positions,
+                            self._send_band_ptrs,
+                            self._k_partial,
+                            v_partials,
+                            self._send_stats_local,
+                            self.rank,
+                            self.world,
+                            self.used,
+                            qknorm_rope.eps,
+                        )
+                    else:
+                        mod.kv_stats_and_q_boundary(
+                            q,
+                            k,
+                            v,
+                            qknorm_rope.q_weight,
+                            qknorm_rope.k_weight,
+                            qknorm_rope.cos_sin_cache,
+                            qknorm_rope.positions,
+                            self._send_band_ptrs,
+                            self._k_partial,
+                            self._v_partial,
+                            self._send_stats_local,
+                            self.rank,
+                            self.world,
+                            self.used,
+                            qknorm_rope.eps,
+                        )
+                    self._post_statistics(self._send_stats_local)
+                    # Overlap interior Q norm+RoPE+amax+INT8 packing with the in-flight RDMA stats AllGather.
+                    mod.q_interior_pack(
                         q,
-                        k,
-                        v,
                         qknorm_rope.q_weight,
-                        qknorm_rope.k_weight,
                         qknorm_rope.cos_sin_cache,
                         qknorm_rope.positions,
                         self._send_band_ptrs,
-                        self._k_partial,
-                        self._v_partial,
-                        self._send_stats_local,
                         self.rank,
                         self.world,
                         self.used,
                         qknorm_rope.eps,
                     )
-                self._post_statistics(self._send_stats_local)
-                # Overlap interior Q norm+RoPE+amax+INT8 packing with the in-flight RDMA stats AllGather.
-                mod.q_interior_pack(
-                    q,
-                    qknorm_rope.q_weight,
-                    qknorm_rope.cos_sin_cache,
-                    qknorm_rope.positions,
-                    self._send_band_ptrs,
-                    self.rank,
-                    self.world,
-                    self.used,
-                    qknorm_rope.eps,
-                )
-                self._wait_statistics()
-                mod.finalize_and_pack_q_boundary(
-                    self.statistics,
-                    q,
-                    self._send_band_ptrs,
-                    self._k_mean_global,
-                    self._v_scale_global,
-                    self._q_boundary_final,
-                    self._k_boundary_final,
-                    self.rank,
-                    self.world,
-                    self.used,
-                )
+                    self._wait_statistics()
+                    mod.finalize_and_pack_q_boundary(
+                        self.statistics,
+                        q,
+                        self._send_band_ptrs,
+                        self._k_mean_global,
+                        self._v_scale_global,
+                        self._q_boundary_final,
+                        self._k_boundary_final,
+                        self.rank,
+                        self.world,
+                        self.used,
+                    )
                 v_scale_global = self._v_scale_global
 
                 self._wait_output_sent(caller)
                 own_tokens = []
                 for g in range(self.groups):
-                    mod.quant_kv_fused_band(
-                        k,
-                        v,
-                        self._k_mean_global,
-                        self._k_boundary_final,
-                        self._v_scale_global,
-                        self.send_band[g],
-                        g,
-                        self.rank,
-                        self.world,
-                        self.used,
-                    )
+                    if self._use_strided_pack:
+                        mod.quant_kv_fused_band_partition(
+                            k,
+                            v,
+                            self._k_mean_global,
+                            self._k_boundary_final,
+                            self._v_scale_global,
+                            self.send_band[g],
+                            g,
+                            self.rank,
+                            self.world,
+                            self.used,
+                            self._row_start,
+                            self.capacity,
+                        )
+                    else:
+                        mod.quant_kv_fused_band(
+                            k,
+                            v,
+                            self._k_mean_global,
+                            self._k_boundary_final,
+                            self._v_scale_global,
+                            self.send_band[g],
+                            g,
+                            self.rank,
+                            self.world,
+                            self.used,
+                        )
                     deps.link(("quant", g), caller, send_stream)
                     self.mesh.post(g, send_stream)
                     own_tokens.append(deps.signal(("own", g), send_stream))
             else:
                 # Zero trailing padding rows beyond the global live prefix before local_stats, matching sage_ulysses.py.
-                local_used = max(0, min(self.shard, self.used - self.rank * self.shard))
-                if local_used < self.shard:
+                local_used = max(0, min(self.local_rows, self.used - self._row_start))
+                if local_used < self.local_rows:
                     q[local_used:].zero_()
                     k[local_used:].zero_()
                     v[local_used:].zero_()
                 q4, k4, v4 = q[None], k[None], v[None]
                 lowp = _lowp()
-                send_stats_local, context = lowp.local_stats(
-                    q4, k4, v4, rank=self.rank, world_size=self.world, used_sequence=self.used
-                )
-                if self.q_early:
-                    self._post_statistics(send_stats_local)
-                    self._quantize_q_bands(q4, context.q_amax)
+                if self._use_strided_pack:
+                    q_amax_local = local_aligned_stats(
+                        q4, k4, v4, lowp, self._send_stats_buf
+                    )
+                    self._post_statistics(self._send_stats_buf)
+                    if self.q_early:
+                        self._quantize_q_bands(q4, q_amax_local)
                     self._wait_statistics()
+                    stats = finalize_aligned_stats(
+                        self.statistics,
+                        q_amax_local,
+                        k4,
+                        lowp,
+                        world=self.world,
+                        used=self.used,
+                        local_used=local_used,
+                    )
                 else:
+                    send_stats_local, context = lowp.local_stats(
+                        q4,
+                        k4,
+                        v4,
+                        rank=self.rank,
+                        world_size=self.world,
+                        used_sequence=self.used,
+                    )
                     self._post_statistics(send_stats_local)
+                    if self.q_early:
+                        self._quantize_q_bands(q4, context.q_amax)
                     self._wait_statistics()
-                stats = lowp.finalize_stats(self.statistics, context, k4)
+                    stats = lowp.finalize_stats(self.statistics, context, k4)
                 v_scale_global = stats.v_scale_global
 
                 self._wait_output_sent(caller)
                 own_tokens = []
-                per_band = band_stats(stats, self.local_heads, self.world, self.band_order)
+                per_band = band_stats(
+                    stats, self.local_heads, self.world, self.band_order
+                )
                 for g in range(self.groups):
                     self._quantize_band(g, q4, k4, v4, per_band[g])
                     deps.link(("quant", g), caller, send_stream)
@@ -818,25 +1143,27 @@ class PreparedHeadPipeline:
             output: torch.Tensor | None = None
             output_i32: torch.Tensor
             if fuse_all_out_bands:
-                output_i32 = self._own_out_i32
+                output_i32 = self._own_out_i32[: self.local_rows]
             else:
                 output = torch.empty(
-                    (self.shard, self.heads, self.dim), device=q.device, dtype=q.dtype
+                    (self.local_rows, self.heads, self.dim),
+                    device=q.device,
+                    dtype=q.dtype,
                 )
                 output.record_stream(arrive_stream)
                 if self.attn_stream is not None:
                     output.record_stream(self.attn_stream)
-                output_i32 = output.view(self.shard, -1).view(torch.int32)
+                output_i32 = output.view(self.local_rows, -1).view(torch.int32)
             output_q: torch.Tensor | None = None
             output_s: torch.Tensor | None = None
             if out_quant_mod is not None:
                 output_q = torch.empty(
-                    (self.shard, self.heads * self.dim),
+                    (self.local_rows, self.heads * self.dim),
                     device=q.device,
                     dtype=torch.float8_e4m3fn,
                 )
                 output_s = torch.empty(
-                    (self.shard, 1), device=q.device, dtype=torch.float32
+                    (self.local_rows, 1), device=q.device, dtype=torch.float32
                 )
                 output_q.record_stream(arrive_stream)
                 output_s.record_stream(arrive_stream)
@@ -879,9 +1206,10 @@ class PreparedHeadPipeline:
                         attn,
                         output_i32,
                         self.send_out_band[g],
+                        offsets=self._offsets_dev,
+                        max_rows=self._max_rows,
                         own_col=own_col,
                         own_rank=self.rank,
-                        shard=self.shard,
                         used=self.used,
                         width_words=width_words,
                     )
@@ -903,7 +1231,7 @@ class PreparedHeadPipeline:
                                 and output_s is not None
                             )
                             out_quant_mod.gather_all_bands_quant_fp8(
-                                self._own_out,
+                                self._own_out[: self.local_rows],
                                 self._recv_out_band_ptrs,
                                 output_q.view(torch.uint8),
                                 output_s,
@@ -929,7 +1257,7 @@ class PreparedHeadPipeline:
                             PeerRows(
                                 self.recv_out_band[g],
                                 output_i32,
-                                self.shard,
+                                self.local_rows,
                                 width_words,
                                 head_start * (self.dim // 2),
                                 self.local_heads * (self.dim // 2),
@@ -952,7 +1280,7 @@ class PreparedHeadPipeline:
                                         self.recv_outputs[peer][g],
                                         0,
                                         width_bytes,
-                                        self.shard,
+                                        self.local_rows,
                                         width_bytes,
                                         row_bytes,
                                     )
@@ -969,6 +1297,12 @@ class PreparedHeadPipeline:
                 joins.append(("attn", self.attn_stream))
             for name, stream in joins:
                 deps.link(("join", name), stream, caller)
+            if self._timing_enabled:
+                if self._timing_call % self._timing_every == 0:
+                    end_ev = torch.cuda.Event(enable_timing=True)
+                    end_ev.record(caller)
+                    self._prev_end_event = end_ev
+                self._timing_call += 1
             self.mesh.check()
             if output_q is not None and output_s is not None:
                 return (output_q, output_s)
@@ -981,9 +1315,39 @@ class PreparedHeadPipeline:
 
 
 _active: PreparedHeadPipeline | None = None
+_pending_timing_every: int | None = None
 
 
-def _serves(group: dist.ProcessGroup, shape: tuple[int, int, int], used: int) -> bool:
+def active_pipeline() -> PreparedHeadPipeline | None:
+    return _active if (_active is not None and _active._release.alive) else None
+
+
+def begin_request_timing(*, sample_every: int = 4) -> None:
+    global _pending_timing_every
+    _pending_timing_every = max(1, int(sample_every))
+    inst = active_pipeline()
+    if inst is not None:
+        inst.begin_request_timing(sample_every=_pending_timing_every)
+
+
+def note_step_boundary() -> None:
+    inst = active_pipeline()
+    if inst is not None:
+        inst.note_step_boundary()
+
+
+def finish_request_timing() -> list[float]:
+    global _pending_timing_every
+    _pending_timing_every = None
+    inst = active_pipeline()
+    if inst is None:
+        return []
+    return inst.finish_request_timing()
+
+
+def _serves(
+    group: dist.ProcessGroup, shape: tuple[int, int, int], used: int
+) -> bool:
     return (
         _active is not None
         and _active.group is group
@@ -993,26 +1357,47 @@ def _serves(group: dist.ProcessGroup, shape: tuple[int, int, int], used: int) ->
 
 
 def release_unless(
-    group: dist.ProcessGroup, shape: tuple[int, int, int], used: int
+    group: dist.ProcessGroup,
+    shape: tuple[int, int, int],
+    used: int,
+    *,
+    partition: RowPartition | None = None,
 ) -> int:
     global _active
-    if _serves(group, shape, used):
+    cap_shape = (
+        (partition.capacity, shape[1], shape[2]) if partition is not None else shape
+    )
+    if _serves(group, cap_shape, used):
+        if partition is not None:
+            assert _active is not None
+            _active.set_partition(partition)
         return 0
     if _active is not None:
         _active.close()
         _active = None
-    return pinned_bytes(dist.get_world_size(group), shape)
+    return pinned_bytes(dist.get_world_size(group), cap_shape)
 
 
 def pipeline(
-    group: dist.ProcessGroup, shape: tuple[int, int, int], used: int
+    group: dist.ProcessGroup,
+    shape: tuple[int, int, int],
+    used: int,
+    *,
+    partition: RowPartition | None = None,
 ) -> PreparedHeadPipeline:
     global _active
-    if _serves(group, shape, used):
+    cap_shape = (
+        (partition.capacity, shape[1], shape[2]) if partition is not None else shape
+    )
+    if _serves(group, cap_shape, used):
         assert _active is not None
+        if partition is not None:
+            _active.set_partition(partition)
         return _active
-    release_unless(group, shape, used)
-    _active = PreparedHeadPipeline(group, shape, used)
+    release_unless(group, shape, used, partition=partition)
+    _active = PreparedHeadPipeline(group, cap_shape, used, partition=partition)
+    if _pending_timing_every is not None:
+        _active.begin_request_timing(sample_every=_pending_timing_every)
     return _active
 
 
@@ -1034,13 +1419,14 @@ def forward(
     routed: bool | None = None,
     qknorm_rope: QKNormRopeSpec | None = None,
     return_token_fp8: bool = False,
+    partition: RowPartition | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     global _active
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
 
     group = get_sp_group().ulysses_group
     shape = (int(q.shape[0]), int(q.shape[1]), int(q.shape[2]))
-    inst = pipeline(group, shape, used)
+    inst = pipeline(group, shape, used, partition=partition)
     try:
         return inst.run(
             q,

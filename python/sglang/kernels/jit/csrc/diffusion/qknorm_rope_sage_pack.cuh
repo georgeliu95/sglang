@@ -550,6 +550,7 @@ __global__ void q_norm_rope_pack_kernel(const QNormRopePackParams __grid_constan
 
 struct FinalizeStatsParams {
   const float* __restrict__ gathered;
+  const int32_t* __restrict__ offsets;  // nullptr for uniform rank * shard
   bf16_t* __restrict__ k_mean_global;
   float* __restrict__ v_scale_global;
   float* __restrict__ q_boundary_final;
@@ -561,6 +562,21 @@ struct FinalizeStatsParams {
   uint32_t num_heads;
   uint32_t per_rank;
 };
+
+SGL_DEVICE void rank_row_bounds(
+    const int32_t* offsets,
+    uint32_t r,
+    uint32_t shard,
+    uint32_t& start,
+    uint32_t& stop) {
+  if (offsets != nullptr) {
+    start = static_cast<uint32_t>(offsets[r]);
+    stop = static_cast<uint32_t>(offsets[r + 1]);
+  } else {
+    start = r * shard;
+    stop = start + shard;
+  }
+}
 
 template <bool kUsePDL>
 __global__ void finalize_sage_stats_kernel(const FinalizeStatsParams __grid_constant__ p) {
@@ -600,16 +616,26 @@ __global__ void finalize_sage_stats_kernel(const FinalizeStatsParams __grid_cons
   p.k_mean_global[h * kHeadDim + d] = k_mean_bf16;
   p.v_scale_global[h * kHeadDim + d] = vm * inv_v_scale_max;
 
+  uint32_t my_start = 0u;
+  uint32_t my_stop = 0u;
+  rank_row_bounds(p.offsets, p.rank, p.shard, my_start, my_stop);
+
   if (d == 0) {
-    const uint32_t my_q_first = (p.rank * p.shard) / kQGroup;
-    const uint32_t my_q_last = (p.rank * p.shard + p.shard - 1u) / kQGroup;
+    const uint32_t my_q_first = my_start / kQGroup;
+    const uint32_t my_q_last = (my_stop - 1u) / kQGroup;
     const uint32_t q_bgs[2] = {my_q_first, my_q_last};
     for (uint32_t b = 0; b < 2; ++b) {
       const uint32_t bg = q_bgs[b];
       float merged = 1e-7f;
       for (uint32_t other = 0; other < p.world; ++other) {
-        const uint32_t of = (other * p.shard) / kQGroup;
-        const uint32_t ol = (other * p.shard + p.shard - 1u) / kQGroup;
+        uint32_t o_start = 0u;
+        uint32_t o_stop = 0u;
+        rank_row_bounds(p.offsets, other, p.shard, o_start, o_stop);
+        if (o_stop <= o_start) {
+          continue;
+        }
+        const uint32_t of = o_start / kQGroup;
+        const uint32_t ol = (o_stop - 1u) / kQGroup;
         if (bg < of || bg > ol) {
           continue;
         }
@@ -622,16 +648,22 @@ __global__ void finalize_sage_stats_kernel(const FinalizeStatsParams __grid_cons
   }
 
   const float mean32 = __bfloat162float(k_mean_bf16);
-  const uint32_t my_k_first = (p.rank * p.shard) / kKGroup;
-  const uint32_t my_k_last = (p.rank * p.shard + p.shard - 1u) / kKGroup;
+  const uint32_t my_k_first = my_start / kKGroup;
+  const uint32_t my_k_last = (my_stop - 1u) / kKGroup;
   const uint32_t k_bgs[2] = {my_k_first, my_k_last};
 
   for (uint32_t b = 0; b < 2; ++b) {
     const uint32_t bg = k_bgs[b];
     float local_max = 1e-7f;
     for (uint32_t other = 0; other < p.world; ++other) {
-      const uint32_t of = (other * p.shard) / kKGroup;
-      const uint32_t ol = (other * p.shard + p.shard - 1u) / kKGroup;
+      uint32_t o_start = 0u;
+      uint32_t o_stop = 0u;
+      rank_row_bounds(p.offsets, other, p.shard, o_start, o_stop);
+      if (o_stop <= o_start) {
+        continue;
+      }
+      const uint32_t of = o_start / kKGroup;
+      const uint32_t ol = (o_stop - 1u) / kKGroup;
       if (bg < of || bg > ol) {
         continue;
       }
@@ -1074,6 +1106,7 @@ SGL_DEVICE float div_full_f32(float a, float b) {
 struct WireToCakeParams {
   const uint8_t* __restrict__ wire;
   const uint8_t* __restrict__ own;
+  const int32_t* __restrict__ offsets;  // nullptr for uniform rank * shard
   uint8_t* __restrict__ cq;
   uint8_t* __restrict__ ck;
   uint8_t* __restrict__ cv;
@@ -1086,6 +1119,7 @@ struct WireToCakeParams {
   uint64_t q_scale_offset;
   uint64_t k_scale_offset;
   uint32_t shard;
+  uint32_t world;
   uint32_t used;
   uint32_t logical;
   uint32_t vs;
@@ -1095,16 +1129,43 @@ struct WireToCakeParams {
   float pool_scale;  // softmax_scale * log2(e)
 };
 
+SGL_DEVICE void find_owner_and_bounds(
+    const WireToCakeParams& p,
+    uint32_t token,
+    uint32_t& owner,
+    uint32_t& start,
+    uint32_t& owner_rows) {
+  if (p.offsets != nullptr) {
+    uint32_t r = 0u;
+    for (uint32_t i = 1u; i < p.world; ++i) {
+      if (token >= static_cast<uint32_t>(p.offsets[i])) {
+        r = i;
+      }
+    }
+    owner = r;
+    start = static_cast<uint32_t>(p.offsets[r]);
+    owner_rows = static_cast<uint32_t>(p.offsets[r + 1u]) - start;
+  } else {
+    owner = token / p.shard;
+    start = owner * p.shard;
+    owner_rows = p.shard;
+  }
+}
+
 SGL_DEVICE float load_q_scale_slot(const WireToCakeParams& p, uint32_t g_q) {
   const uint32_t live_qg = (p.logical + kQGroup - 1u) / kQGroup;
   if (g_q >= live_qg) {
     return 0.0f;
   }
-  const uint32_t owner = (g_q * kQGroup) / p.shard;
-  const uint32_t slot = g_q - (owner * p.shard) / kQGroup;
+  uint32_t owner = 0u;
+  uint32_t start = 0u;
+  uint32_t owner_rows = 0u;
+  find_owner_and_bounds(p, g_q * kQGroup, owner, start, owner_rows);
+  const uint32_t slot = g_q - start / kQGroup;
+  const uint64_t owner_q_off = 3ull * static_cast<uint64_t>(owner_rows) * kHeadDim;
   const uint8_t* base = (owner == p.rank ? p.own : p.wire) +
                         static_cast<uint64_t>(owner) * p.chunk_bytes;
-  return reinterpret_cast<const float*>(base + p.q_scale_offset)[slot];
+  return reinterpret_cast<const float*>(base + owner_q_off)[slot];
 }
 
 template <bool kPool, bool kUsePDL>
@@ -1140,11 +1201,18 @@ __global__ void wire_to_cake_cuda_kernel(const WireToCakeParams __grid_constant_
       const uint32_t live_kg = (p.logical + kKGroup - 1u) / kKGroup;
       float val = 0.0f;
       if (g_k < live_kg) {
-        const uint32_t owner = (g_k * kKGroup) / p.shard;
-        const uint32_t slot = g_k - (owner * p.shard) / kKGroup;
+        uint32_t owner = 0u;
+        uint32_t start = 0u;
+        uint32_t owner_rows = 0u;
+        find_owner_and_bounds(p, g_k * kKGroup, owner, start, owner_rows);
+        const uint32_t slot = g_k - start / kKGroup;
+        const uint32_t owner_q_slots = (owner_rows + 2u * kQGroup - 2u) / kQGroup;
+        const uint64_t owner_k_off =
+            3ull * static_cast<uint64_t>(owner_rows) * kHeadDim +
+            static_cast<uint64_t>(owner_q_slots) * sizeof(float);
         const uint8_t* base = (owner == p.rank ? p.own : p.wire) +
                               static_cast<uint64_t>(owner) * p.chunk_bytes;
-        val = reinterpret_cast<const float*>(base + p.k_scale_offset)[slot];
+        val = reinterpret_cast<const float*>(base + owner_k_off)[slot];
       }
       p.cks[g_k] = val;
       s_ks = val;
@@ -1155,13 +1223,17 @@ __global__ void wire_to_cake_cuda_kernel(const WireToCakeParams __grid_constant_
   uint4 q_u4 = make_uint4(0u, 0u, 0u, 0u);
   uint4 k_u4 = make_uint4(0u, 0u, 0u, 0u);
   if (t < p.used) {
-    const uint32_t src = t / p.shard;
-    const uint32_t local_t = t - src * p.shard;
+    uint32_t src = 0u;
+    uint32_t src_start = 0u;
+    uint32_t src_rows = 0u;
+    find_owner_and_bounds(p, t, src, src_start, src_rows);
+    const uint32_t local_t = t - src_start;
+    const uint64_t src_main = static_cast<uint64_t>(src_rows) * kHeadDim;
     const uint8_t* base = (src == p.rank ? p.own : p.wire) +
                           static_cast<uint64_t>(src) * p.chunk_bytes +
                           static_cast<uint64_t>(local_t) * kHeadDim + d_base;
     q_u4 = *reinterpret_cast<const uint4*>(base);
-    k_u4 = *reinterpret_cast<const uint4*>(base + p.main_bytes);
+    k_u4 = *reinterpret_cast<const uint4*>(base + src_main);
     const uint64_t out_off = static_cast<uint64_t>(t) * kHeadDim + d_base;
     *reinterpret_cast<uint4*>(p.cq + out_off) = q_u4;
     *reinterpret_cast<uint4*>(p.ck + out_off) = k_u4;
@@ -1173,10 +1245,14 @@ __global__ void wire_to_cake_cuda_kernel(const WireToCakeParams __grid_constant_
       (t & ~15u) + (((p16 >> 1) & 1u) << 3) + ((p16 >> 2) << 1) + (p16 & 1u);
   uint4 v_u4 = make_uint4(0u, 0u, 0u, 0u);
   if (vtoken < p.logical && t < p.vs) {
-    const uint32_t vsrc = vtoken / p.shard;
-    const uint32_t vlocal_t = vtoken - vsrc * p.shard;
+    uint32_t vsrc = 0u;
+    uint32_t vsrc_start = 0u;
+    uint32_t vsrc_rows = 0u;
+    find_owner_and_bounds(p, vtoken, vsrc, vsrc_start, vsrc_rows);
+    const uint32_t vlocal_t = vtoken - vsrc_start;
+    const uint64_t vsrc_main = static_cast<uint64_t>(vsrc_rows) * kHeadDim;
     const uint8_t* vbase = (vsrc == p.rank ? p.own : p.wire) +
-                           static_cast<uint64_t>(vsrc) * p.chunk_bytes + 2 * p.main_bytes +
+                           static_cast<uint64_t>(vsrc) * p.chunk_bytes + 2 * vsrc_main +
                            static_cast<uint64_t>(vlocal_t) * kHeadDim + d_base;
     v_u4 = *reinterpret_cast<const uint4*>(vbase);
   }
@@ -1268,9 +1344,22 @@ inline void chunk_layout(
   chunk_bytes = (raw + 127u) / 128u * 128u;
 }
 
+inline void chunk_layout_for_partition(
+    uint32_t local_rows,
+    uint32_t capacity,
+    uint64_t& main_bytes,
+    uint64_t& q_scale_offset,
+    uint64_t& k_scale_offset,
+    uint64_t& chunk_bytes) {
+  uint64_t unused_local_cb = 0;
+  chunk_layout(local_rows, main_bytes, q_scale_offset, k_scale_offset, unused_local_cb);
+  uint64_t cap_main = 0, cap_qs = 0, cap_ks = 0;
+  chunk_layout(capacity, cap_main, cap_qs, cap_ks, chunk_bytes);
+}
+
 template <bool kUsePDL>
 struct QKNormRopeSagePackOps {
-  static void kv_stats_and_q_boundary(
+  static void kv_stats_and_q_boundary_impl(
       const tvm::ffi::TensorView q,
       const tvm::ffi::TensorView k,
       const tvm::ffi::TensorView v,
@@ -1285,6 +1374,8 @@ struct QKNormRopeSagePackOps {
       int64_t rank,
       int64_t world,
       int64_t used,
+      int64_t row_start,
+      int64_t capacity,
       float eps) {
     using namespace host;
     auto device = SymbolicDevice{};
@@ -1308,13 +1399,24 @@ struct QKNormRopeSagePackOps {
     TensorMatcher({-1, kRopeDim}).with_dtype<bf16_t>().with_device(device).verify(cos_sin_cache);
     TensorMatcher({T}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
 
-    const uint32_t shard = static_cast<uint32_t>(T.unwrap());
-    const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t num_heads_i64 = H.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(rank >= 0 && rank < world, "rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0x3fffffffll, "shard out of range");
+    RuntimeCheck(capacity >= shard_i64 && capacity <= 0x3fffffffll, "capacity out of range");
+    RuntimeCheck(row_start >= 0 && row_start + shard_i64 <= 0x7fffffffll, "row_start out of range");
+    RuntimeCheck(used >= 0 && used <= 0x7fffffffll, "used out of range");
+    RuntimeCheck(
+        num_heads_i64 > 0 && num_heads_i64 <= 0xffffffffll && num_heads_i64 % world == 0,
+        "heads must be positive and divisible by world");
+    const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t capacity_u = static_cast<uint32_t>(capacity);
+    const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
     const uint32_t world_u = static_cast<uint32_t>(world);
-    const uint32_t rank_u = static_cast<uint32_t>(rank);
     const uint32_t used_u = static_cast<uint32_t>(used);
     const uint32_t local_heads = num_heads / world_u;
-    const uint32_t global_offset = rank_u * shard;
+    const uint32_t global_offset = static_cast<uint32_t>(row_start);
     const uint32_t local_used = (used_u > global_offset) ? min(shard, used_u - global_offset) : 0u;
     const uint32_t num_chunks = div_ceil(shard, kChunkTokens);
     const uint32_t q_first = global_offset / kQGroup;
@@ -1322,7 +1424,7 @@ struct QKNormRopeSagePackOps {
     const uint32_t q_touched = q_last - q_first + 1u;
 
     uint64_t main_bytes, q_scale_offset, k_scale_offset, chunk_bytes;
-    chunk_layout(shard, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+    chunk_layout_for_partition(shard, capacity_u, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
 
     const KVStatsChunkParams kv_params{
         .k_ptr = k.data_ptr(),
@@ -1400,7 +1502,52 @@ struct QKNormRopeSagePackOps {
     }
   }
 
-  static void kv_stats_from_v_partials_and_q_boundary(
+  static void kv_stats_and_q_boundary(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_partial,
+      const tvm::ffi::TensorView v_partial,
+      const tvm::ffi::TensorView send_stats,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      float eps) {
+    const int64_t shard = q.size(0);
+    kv_stats_and_q_boundary_impl(
+        q, k, v, q_weight, k_weight, cos_sin_cache, positions, send_band_ptrs,
+        k_partial, v_partial, send_stats, rank, world, used, rank * shard, shard, eps);
+  }
+
+  static void kv_stats_and_q_boundary_partition(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_partial,
+      const tvm::ffi::TensorView v_partial,
+      const tvm::ffi::TensorView send_stats,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity,
+      float eps) {
+    kv_stats_and_q_boundary_impl(
+        q, k, v, q_weight, k_weight, cos_sin_cache, positions, send_band_ptrs,
+        k_partial, v_partial, send_stats, rank, world, used, row_start, capacity, eps);
+  }
+
+  static void kv_stats_from_v_partials_and_q_boundary_impl(
       const tvm::ffi::TensorView q,
       const tvm::ffi::TensorView k,
       const tvm::ffi::TensorView v,
@@ -1415,6 +1562,8 @@ struct QKNormRopeSagePackOps {
       int64_t rank,
       int64_t world,
       int64_t used,
+      int64_t row_start,
+      int64_t capacity,
       float eps) {
     using namespace host;
     auto device = SymbolicDevice{};
@@ -1446,14 +1595,17 @@ struct QKNormRopeSagePackOps {
     const int64_t vp_i64 = VP.unwrap();
     RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
     RuntimeCheck(rank >= 0 && rank < world, "rank out of range");
-    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0xffffffffll, "shard out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0x3fffffffll, "shard out of range");
+    RuntimeCheck(capacity >= shard_i64 && capacity <= 0x3fffffffll, "capacity out of range");
+    RuntimeCheck(row_start >= 0 && row_start + shard_i64 <= 0x7fffffffll, "row_start out of range");
+    RuntimeCheck(used >= 0 && used <= 0x7fffffffll, "used out of range");
     RuntimeCheck(num_heads_i64 > 0 && num_heads_i64 <= 0xffffffffll && num_heads_i64 % world == 0, "heads must be positive and divisible by world");
     RuntimeCheck(vp_i64 > 0 && vp_i64 <= 0xffffffffll, "v_ext_partials rows out of range");
     RuntimeCheck(VHD.unwrap() == num_heads_i64 * static_cast<int64_t>(kHeadDim), "v_ext_partials width mismatch");
     const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t capacity_u = static_cast<uint32_t>(capacity);
     const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
     const uint32_t world_u = static_cast<uint32_t>(world);
-    const uint32_t rank_u = static_cast<uint32_t>(rank);
     const uint32_t used_u = static_cast<uint32_t>(used);
     const uint32_t local_heads = num_heads / world_u;
     const uint32_t num_chunks = div_ceil(shard, kChunkTokens);
@@ -1466,14 +1618,14 @@ struct QKNormRopeSagePackOps {
     TensorMatcher({H, KP_C, D}).with_dtype<float>().with_device(device).verify(k_partial);
     TensorMatcher({LH}).with_dtype<int64_t>().with_device(device).verify(send_band_ptrs);
     TensorMatcher({SS}).with_dtype<float>().with_device(device).verify(send_stats);
-    const uint32_t global_offset = rank_u * shard;
+    const uint32_t global_offset = static_cast<uint32_t>(row_start);
     const uint32_t local_used = (used_u > global_offset) ? min(shard, used_u - global_offset) : 0u;
     const uint32_t q_first = global_offset / kQGroup;
     const uint32_t q_last = (global_offset + shard - 1u) / kQGroup;
     const uint32_t q_touched = q_last - q_first + 1u;
 
     uint64_t main_bytes, q_scale_offset, k_scale_offset, chunk_bytes;
-    chunk_layout(shard, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+    chunk_layout_for_partition(shard, capacity_u, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
 
     const KVStatsChunkParams kv_params{
         .k_ptr = k.data_ptr(),
@@ -1551,7 +1703,52 @@ struct QKNormRopeSagePackOps {
     }
   }
 
-  static void q_interior_pack(
+  static void kv_stats_from_v_partials_and_q_boundary(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_partial,
+      const tvm::ffi::TensorView v_ext_partials,
+      const tvm::ffi::TensorView send_stats,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      float eps) {
+    const int64_t shard = q.size(0);
+    kv_stats_from_v_partials_and_q_boundary_impl(
+        q, k, v, q_weight, k_weight, cos_sin_cache, positions, send_band_ptrs,
+        k_partial, v_ext_partials, send_stats, rank, world, used, rank * shard, shard, eps);
+  }
+
+  static void kv_stats_from_v_partials_and_q_boundary_partition(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_partial,
+      const tvm::ffi::TensorView v_ext_partials,
+      const tvm::ffi::TensorView send_stats,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity,
+      float eps) {
+    kv_stats_from_v_partials_and_q_boundary_impl(
+        q, k, v, q_weight, k_weight, cos_sin_cache, positions, send_band_ptrs,
+        k_partial, v_ext_partials, send_stats, rank, world, used, row_start, capacity, eps);
+  }
+
+  static void q_interior_pack_impl(
       const tvm::ffi::TensorView q,
       const tvm::ffi::TensorView q_weight,
       const tvm::ffi::TensorView cos_sin_cache,
@@ -1560,6 +1757,8 @@ struct QKNormRopeSagePackOps {
       int64_t rank,
       int64_t world,
       int64_t used,
+      int64_t row_start,
+      int64_t capacity,
       float eps) {
     using namespace host;
     auto device = SymbolicDevice{};
@@ -1577,13 +1776,24 @@ struct QKNormRopeSagePackOps {
     TensorMatcher({-1, kRopeDim}).with_dtype<bf16_t>().with_device(device).verify(cos_sin_cache);
     TensorMatcher({T}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
 
-    const uint32_t shard = static_cast<uint32_t>(T.unwrap());
-    const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t num_heads_i64 = H.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(rank >= 0 && rank < world, "rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0x3fffffffll, "shard out of range");
+    RuntimeCheck(capacity >= shard_i64 && capacity <= 0x3fffffffll, "capacity out of range");
+    RuntimeCheck(row_start >= 0 && row_start + shard_i64 <= 0x7fffffffll, "row_start out of range");
+    RuntimeCheck(used >= 0 && used <= 0x7fffffffll, "used out of range");
+    RuntimeCheck(
+        num_heads_i64 > 0 && num_heads_i64 <= 0xffffffffll && num_heads_i64 % world == 0,
+        "heads must be positive and divisible by world");
+    const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t capacity_u = static_cast<uint32_t>(capacity);
+    const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
     const uint32_t world_u = static_cast<uint32_t>(world);
-    const uint32_t rank_u = static_cast<uint32_t>(rank);
     const uint32_t used_u = static_cast<uint32_t>(used);
     const uint32_t local_heads = num_heads / world_u;
-    const uint32_t global_offset = rank_u * shard;
+    const uint32_t global_offset = static_cast<uint32_t>(row_start);
     const uint32_t local_used = (used_u > global_offset) ? min(shard, used_u - global_offset) : 0u;
     const uint32_t q_first = global_offset / kQGroup;
     const uint32_t q_last = (global_offset + shard - 1u) / kQGroup;
@@ -1593,7 +1803,7 @@ struct QKNormRopeSagePackOps {
     }
 
     uint64_t main_bytes, q_scale_offset, k_scale_offset, chunk_bytes;
-    chunk_layout(shard, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+    chunk_layout_for_partition(shard, capacity_u, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
 
     const QNormRopePackParams q_params{
         .q_ptr = q.data_ptr(),
@@ -1625,7 +1835,40 @@ struct QKNormRopeSagePackOps {
     }
   }
 
-  static void finalize_and_pack_q_boundary(
+  static void q_interior_pack(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      float eps) {
+    const int64_t shard = q.size(0);
+    q_interior_pack_impl(
+        q, q_weight, cos_sin_cache, positions, send_band_ptrs,
+        rank, world, used, rank * shard, shard, eps);
+  }
+
+  static void q_interior_pack_partition(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity,
+      float eps) {
+    q_interior_pack_impl(
+        q, q_weight, cos_sin_cache, positions, send_band_ptrs,
+        rank, world, used, row_start, capacity, eps);
+  }
+
+  static void finalize_and_pack_q_boundary_impl(
       const tvm::ffi::TensorView gathered,
       const tvm::ffi::TensorView q,
       const tvm::ffi::TensorView send_band_ptrs,
@@ -1633,9 +1876,12 @@ struct QKNormRopeSagePackOps {
       const tvm::ffi::TensorView v_scale_global,
       const tvm::ffi::TensorView q_boundary_final,
       const tvm::ffi::TensorView k_boundary_final,
+      const int32_t* offsets_ptr,
       int64_t rank,
       int64_t world,
-      int64_t used) {
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity) {
     using namespace host;
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
@@ -1647,23 +1893,36 @@ struct QKNormRopeSagePackOps {
     auto Qh = SymbolicSize{"qh"};
     TensorMatcher({T, H, D}).with_strides({Qt, Qh, 1}).with_dtype<bf16_t>().with_device(device).verify(q);
 
-    const uint32_t shard = static_cast<uint32_t>(T.unwrap());
-    const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t num_heads_i64 = H.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(rank >= 0 && rank < world, "rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0x3fffffffll, "shard out of range");
+    RuntimeCheck(capacity >= shard_i64 && capacity <= 0x3fffffffll, "capacity out of range");
+    RuntimeCheck(row_start >= 0 && row_start + shard_i64 <= 0x7fffffffll, "row_start out of range");
+    RuntimeCheck(used > 0 && used <= 0x7fffffffll, "used out of range");
+    RuntimeCheck(
+        num_heads_i64 > 0 && num_heads_i64 <= 0xffffffffll && num_heads_i64 % world == 0,
+        "heads must be positive and divisible by world");
+    const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t capacity_u = static_cast<uint32_t>(capacity);
+    const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
     const uint32_t world_u = static_cast<uint32_t>(world);
     const uint32_t rank_u = static_cast<uint32_t>(rank);
     const uint32_t used_u = static_cast<uint32_t>(used);
     const uint32_t local_heads = num_heads / world_u;
-    const uint32_t global_offset = rank_u * shard;
+    const uint32_t global_offset = static_cast<uint32_t>(row_start);
     const uint32_t per_rank = num_heads * (6 * kHeadDim + 2);
     const uint32_t q_first = global_offset / kQGroup;
     const uint32_t q_last = (global_offset + shard - 1u) / kQGroup;
     const uint32_t q_touched = q_last - q_first + 1u;
 
     uint64_t main_bytes, q_scale_offset, k_scale_offset, chunk_bytes;
-    chunk_layout(shard, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+    chunk_layout_for_partition(shard, capacity_u, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
 
     const FinalizeStatsParams f_params{
         .gathered = static_cast<const float*>(gathered.data_ptr()),
+        .offsets = offsets_ptr,
         .k_mean_global = static_cast<bf16_t*>(k_mean_global.data_ptr()),
         .v_scale_global = static_cast<float*>(v_scale_global.data_ptr()),
         .q_boundary_final = static_cast<float*>(q_boundary_final.data_ptr()),
@@ -1699,7 +1958,52 @@ struct QKNormRopeSagePackOps {
         .enable_pdl(kUsePDL)(quant_q_boundary_pack_kernel<kUsePDL>, qb_params);
   }
 
-  static void quant_kv_fused_band(
+  static void finalize_and_pack_q_boundary(
+      const tvm::ffi::TensorView gathered,
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_mean_global,
+      const tvm::ffi::TensorView v_scale_global,
+      const tvm::ffi::TensorView q_boundary_final,
+      const tvm::ffi::TensorView k_boundary_final,
+      int64_t rank,
+      int64_t world,
+      int64_t used) {
+    const int64_t shard = q.size(0);
+    finalize_and_pack_q_boundary_impl(
+        gathered, q, send_band_ptrs, k_mean_global, v_scale_global,
+        q_boundary_final, k_boundary_final, nullptr, rank, world, used, rank * shard, shard);
+  }
+
+  static void finalize_and_pack_q_boundary_partition(
+      const tvm::ffi::TensorView gathered,
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_mean_global,
+      const tvm::ffi::TensorView v_scale_global,
+      const tvm::ffi::TensorView q_boundary_final,
+      const tvm::ffi::TensorView k_boundary_final,
+      const tvm::ffi::TensorView offsets,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    device.verify(q.device());
+    auto W1 = SymbolicSize{"offsets_len"};
+    W1.set_value(world + 1);
+    TensorMatcher({W1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+    const auto* offsets_ptr =
+        static_cast<const int32_t*>(pointer::offset(offsets.data_ptr(), offsets.byte_offset()));
+    finalize_and_pack_q_boundary_impl(
+        gathered, q, send_band_ptrs, k_mean_global, v_scale_global,
+        q_boundary_final, k_boundary_final, offsets_ptr, rank, world, used, row_start, capacity);
+  }
+
+  static void quant_kv_fused_band_impl(
       const tvm::ffi::TensorView k,
       const tvm::ffi::TensorView v,
       const tvm::ffi::TensorView k_mean_global,
@@ -1709,7 +2013,9 @@ struct QKNormRopeSagePackOps {
       int64_t band,
       int64_t rank,
       int64_t world,
-      int64_t used) {
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity) {
     using namespace host;
     auto device = SymbolicDevice{};
     device.set_options<kDLGPU>();
@@ -1725,19 +2031,37 @@ struct QKNormRopeSagePackOps {
     TensorMatcher({T, H, D}).with_strides({Kt, Kh, 1}).with_dtype<bf16_t>().with_device(device).verify(k);
     TensorMatcher({T, H, D}).with_strides({Vt, Vh, 1}).with_dtype<bf16_t>().with_device(device).verify(v);
 
-    const uint32_t shard = static_cast<uint32_t>(T.unwrap());
-    const uint32_t num_heads = static_cast<uint32_t>(H.unwrap());
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t num_heads_i64 = H.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(rank >= 0 && rank < world, "rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0x3fffffffll, "shard out of range");
+    RuntimeCheck(capacity >= shard_i64 && capacity <= 0x3fffffffll, "capacity out of range");
+    RuntimeCheck(row_start >= 0 && row_start + shard_i64 <= 0x7fffffffll, "row_start out of range");
+    RuntimeCheck(used >= 0 && used <= 0x7fffffffll, "used out of range");
+    RuntimeCheck(
+        num_heads_i64 > 0 && num_heads_i64 <= 0xffffffffll && num_heads_i64 % world == 0,
+        "heads must be positive and divisible by world");
+    const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t capacity_u = static_cast<uint32_t>(capacity);
+    const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
     const uint32_t world_u = static_cast<uint32_t>(world);
-    const uint32_t rank_u = static_cast<uint32_t>(rank);
     const uint32_t used_u = static_cast<uint32_t>(used);
     const uint32_t local_heads = num_heads / world_u;
-    const uint32_t global_offset = rank_u * shard;
+    RuntimeCheck(band >= 0 && band < static_cast<int64_t>(local_heads), "band out of range");
+    const uint32_t global_offset = static_cast<uint32_t>(row_start);
     const uint32_t k_first = global_offset / kKGroup;
     const uint32_t k_last = (global_offset + shard - 1u) / kKGroup;
     const uint32_t k_touched = k_last - k_first + 1u;
 
     uint64_t main_bytes, q_scale_offset, k_scale_offset, chunk_bytes;
-    chunk_layout(shard, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+    chunk_layout_for_partition(shard, capacity_u, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+
+    auto W = SymbolicSize{"world"};
+    W.set_value(world);
+    auto CB = SymbolicSize{"chunk_bytes"};
+    TensorMatcher({W, CB}).with_dtype<uint8_t>().with_device(device).verify(send_band);
+    RuntimeCheck(static_cast<uint64_t>(CB.unwrap()) >= chunk_bytes, "send_band chunk_bytes too small");
 
     const QuantKVBandParams kv_params{
         .k_ptr = k.data_ptr(),
@@ -1751,7 +2075,7 @@ struct QKNormRopeSagePackOps {
         .v_stride_t_bytes = static_cast<int64_t>(Vt.unwrap() * sizeof(bf16_t)),
         .v_stride_h_bytes = static_cast<int64_t>(Vh.unwrap() * sizeof(bf16_t)),
         .main_bytes = main_bytes,
-        .chunk_bytes = chunk_bytes,
+        .chunk_bytes = static_cast<uint64_t>(CB.unwrap()),
         .k_scale_offset = k_scale_offset,
         .shard = shard,
         .global_offset = global_offset,
@@ -1766,6 +2090,41 @@ struct QKNormRopeSagePackOps {
     const auto dev = device.unwrap();
     LaunchKernel(dim3(k_touched, world_u), (kKGroup / 2u) * kRowLanes, dev)
         .enable_pdl(kUsePDL)(quant_kv_fused_amax_pack_band_kernel<kUsePDL>, kv_params);
+  }
+
+  static void quant_kv_fused_band(
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView k_mean_global,
+      const tvm::ffi::TensorView k_boundary_final,
+      const tvm::ffi::TensorView v_scale_global,
+      const tvm::ffi::TensorView send_band,
+      int64_t band,
+      int64_t rank,
+      int64_t world,
+      int64_t used) {
+    const int64_t shard = k.size(0);
+    quant_kv_fused_band_impl(
+        k, v, k_mean_global, k_boundary_final, v_scale_global, send_band,
+        band, rank, world, used, rank * shard, shard);
+  }
+
+  static void quant_kv_fused_band_partition(
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView k_mean_global,
+      const tvm::ffi::TensorView k_boundary_final,
+      const tvm::ffi::TensorView v_scale_global,
+      const tvm::ffi::TensorView send_band,
+      int64_t band,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      int64_t row_start,
+      int64_t capacity) {
+    quant_kv_fused_band_impl(
+        k, v, k_mean_global, k_boundary_final, v_scale_global, send_band,
+        band, rank, world, used, row_start, capacity);
   }
 
   static void gather_final_band_quant_fp8(
@@ -1895,7 +2254,9 @@ struct QKNormRopeSagePackOps {
       const tvm::ffi::TensorView cks,
       bf16_t* pq_ptr,
       bf16_t* pk_ptr,
-      int64_t shard,
+      const int32_t* offsets_ptr,
+      int64_t capacity,
+      int64_t total_rows,
       int64_t used,
       int64_t rank,
       float pool_scale,
@@ -1911,12 +2272,15 @@ struct QKNormRopeSagePackOps {
     const int64_t cb_i64 = CB.unwrap();
     RuntimeCheck(world_i64 > 0 && world_i64 <= 64, "world out of range");
     RuntimeCheck(rank >= 0 && rank < world_i64, "rank out of range");
-    RuntimeCheck(shard > 0 && shard <= 0x3fffffffll, "shard out of range");
-    const int64_t logical_i64 = world_i64 * shard;
-    RuntimeCheck(logical_i64 <= 0x7fffffffll, "logical sequence out of range");
+    RuntimeCheck(capacity > 0 && capacity <= 0x3fffffffll, "capacity out of range");
+    const int64_t max_logical_i64 = world_i64 * capacity;
+    const int64_t logical_i64 = (offsets_ptr != nullptr) ? total_rows : max_logical_i64;
+    RuntimeCheck(
+        logical_i64 > 0 && logical_i64 <= max_logical_i64 && logical_i64 <= 0x7fffffffll,
+        "logical sequence out of range");
     RuntimeCheck(used > 0 && used <= logical_i64, "used out of range");
 
-    const uint32_t shard_u = static_cast<uint32_t>(shard);
+    const uint32_t shard_u = static_cast<uint32_t>(capacity);
     const uint32_t used_u = static_cast<uint32_t>(used);
     uint64_t main_bytes, q_scale_offset, k_scale_offset, expected_cb;
     chunk_layout(shard_u, main_bytes, q_scale_offset, k_scale_offset, expected_cb);
@@ -1961,6 +2325,7 @@ struct QKNormRopeSagePackOps {
     const WireToCakeParams params{
         .wire = wire_ptr,
         .own = own_ptr,
+        .offsets = offsets_ptr,
         .cq = cq_ptr,
         .ck = ck_ptr,
         .cv = cv_ptr,
@@ -1973,6 +2338,7 @@ struct QKNormRopeSagePackOps {
         .q_scale_offset = q_scale_offset,
         .k_scale_offset = k_scale_offset,
         .shard = shard_u,
+        .world = static_cast<uint32_t>(world_i64),
         .used = used_u,
         .logical = static_cast<uint32_t>(logical_i64),
         .vs = vs,
@@ -2001,7 +2367,36 @@ struct QKNormRopeSagePackOps {
       int64_t shard,
       int64_t used,
       int64_t rank) {
-    wire_to_cake_impl(wire, own, cq, ck, cv, cqs, cks, nullptr, nullptr, shard, used, rank, 0.0f, false);
+    wire_to_cake_impl(
+        wire, own, cq, ck, cv, cqs, cks, nullptr, nullptr, nullptr,
+        shard, wire.size(0) * shard, used, rank, 0.0f, false);
+  }
+
+  static void wire_to_cake_partition(
+      const tvm::ffi::TensorView wire,
+      const tvm::ffi::TensorView own,
+      const tvm::ffi::TensorView cq,
+      const tvm::ffi::TensorView ck,
+      const tvm::ffi::TensorView cv,
+      const tvm::ffi::TensorView cqs,
+      const tvm::ffi::TensorView cks,
+      const tvm::ffi::TensorView offsets,
+      int64_t capacity,
+      int64_t total_rows,
+      int64_t used,
+      int64_t rank) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    device.verify(wire.device());
+    auto W1 = SymbolicSize{"offsets_len"};
+    W1.set_value(wire.size(0) + 1);
+    TensorMatcher({W1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+    const auto* offsets_ptr =
+        static_cast<const int32_t*>(pointer::offset(offsets.data_ptr(), offsets.byte_offset()));
+    wire_to_cake_impl(
+        wire, own, cq, ck, cv, cqs, cks, nullptr, nullptr, offsets_ptr,
+        capacity, total_rows, used, rank, 0.0f, false);
   }
 
   static void wire_to_cake_pool(
@@ -2032,20 +2427,51 @@ struct QKNormRopeSagePackOps {
     D.set_value(kHeadDim);
     TensorMatcher({One, Cells, D}).with_dtype<bf16_t>().with_device(device).verify(pq).verify(pk);
     wire_to_cake_impl(
-        wire,
-        own,
-        cq,
-        ck,
-        cv,
-        cqs,
-        cks,
+        wire, own, cq, ck, cv, cqs, cks,
         static_cast<bf16_t*>(pointer::offset(pq.data_ptr(), pq.byte_offset())),
         static_cast<bf16_t*>(pointer::offset(pk.data_ptr(), pk.byte_offset())),
-        shard,
-        used,
-        rank,
-        pool_scale,
-        true);
+        nullptr, shard, wire.size(0) * shard, used, rank, pool_scale, true);
+  }
+
+  static void wire_to_cake_pool_partition(
+      const tvm::ffi::TensorView wire,
+      const tvm::ffi::TensorView own,
+      const tvm::ffi::TensorView cq,
+      const tvm::ffi::TensorView ck,
+      const tvm::ffi::TensorView cv,
+      const tvm::ffi::TensorView cqs,
+      const tvm::ffi::TensorView cks,
+      const tvm::ffi::TensorView pq,
+      const tvm::ffi::TensorView pk,
+      const tvm::ffi::TensorView offsets,
+      int64_t capacity,
+      int64_t total_rows,
+      int64_t used,
+      int64_t rank,
+      float pool_scale) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    device.verify(wire.device());
+    RuntimeCheck(used > 0 && used <= 0x7fffffffll, "used out of range");
+    auto W1 = SymbolicSize{"offsets_len"};
+    W1.set_value(wire.size(0) + 1);
+    TensorMatcher({W1}).with_dtype<int32_t>().with_device(device).verify(offsets);
+    const uint32_t kg = div_ceil(static_cast<uint32_t>(used), 64u);
+    auto One = SymbolicSize{"one"};
+    One.set_value(1);
+    auto Cells = SymbolicSize{"cells"};
+    Cells.set_value(static_cast<int64_t>(kg) * 4);
+    auto D = SymbolicSize{"dim"};
+    D.set_value(kHeadDim);
+    TensorMatcher({One, Cells, D}).with_dtype<bf16_t>().with_device(device).verify(pq).verify(pk);
+    const auto* offsets_ptr =
+        static_cast<const int32_t*>(pointer::offset(offsets.data_ptr(), offsets.byte_offset()));
+    wire_to_cake_impl(
+        wire, own, cq, ck, cv, cqs, cks,
+        static_cast<bf16_t*>(pointer::offset(pq.data_ptr(), pq.byte_offset())),
+        static_cast<bf16_t*>(pointer::offset(pk.data_ptr(), pk.byte_offset())),
+        offsets_ptr, capacity, total_rows, used, rank, pool_scale, true);
   }
 };
 

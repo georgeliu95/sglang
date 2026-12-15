@@ -84,16 +84,27 @@ def fp8_cute_mm(
     n = b.shape[1]
     variant = _VARIANTS[(n, k)]
     c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    dyn = m % 64 == 0
     cute_a = from_dlpack(a.unsqueeze(-1), assumed_align=16)
     cute_b = from_dlpack(b.T.unsqueeze(-1), assumed_align=16)
     cute_c = from_dlpack(c.unsqueeze(-1), assumed_align=16)
     cute_sa = from_dlpack(sa.reshape(m), assumed_align=4)
     cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
+    if dyn:
+        cute_a = cute_a.mark_compact_shape_dynamic(
+            mode=0, stride_order=(2, 0, 1), divisibility=64
+        )
+        cute_c = cute_c.mark_compact_shape_dynamic(
+            mode=0, stride_order=(2, 0, 1), divisibility=64
+        )
+        cute_sa = cute_sa.mark_compact_shape_dynamic(
+            mode=0, stride_order=(0,), divisibility=64
+        )
     # The kernel ABI carries an unused raw-accumulator operand (write_raw=False).
     raw = from_dlpack(torch.empty((1, 1), device=a.device), assumed_align=4)
     valid_m = cutlass.Int32(0)
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
-    key = (m, n, k, a.device.index or 0, variant)
+    key = ("dyn64" if dyn else m, n, k, a.device.index or 0, variant)
     compiled = _COMPILED.get(key)
     if compiled is None:
         sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count
@@ -133,15 +144,29 @@ def fp8_cute_mm_v_amax(
     partials = torch.empty(
         (v_amax_partial_rows(m), n - v_amax_start), dtype=torch.float32, device=a.device
     )
+    dyn = m % 64 == 0
     cute_a = from_dlpack(a.unsqueeze(-1), assumed_align=16)
     cute_b = from_dlpack(b.T.unsqueeze(-1), assumed_align=16)
     cute_c = from_dlpack(c.unsqueeze(-1), assumed_align=16)
     cute_sa = from_dlpack(sa.reshape(m), assumed_align=4)
     cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
     cute_partials = from_dlpack(partials, assumed_align=4)
+    if dyn:
+        cute_a = cute_a.mark_compact_shape_dynamic(
+            mode=0, stride_order=(2, 0, 1), divisibility=64
+        )
+        cute_c = cute_c.mark_compact_shape_dynamic(
+            mode=0, stride_order=(2, 0, 1), divisibility=64
+        )
+        cute_sa = cute_sa.mark_compact_shape_dynamic(
+            mode=0, stride_order=(0,), divisibility=64
+        )
+        cute_partials = cute_partials.mark_compact_shape_dynamic(
+            mode=0, divisibility=4
+        )
     valid_m_i32 = cutlass.Int32(valid_m)
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
-    key = (m, n, k, a.device.index or 0, variant, "v_amax", v_amax_start)
+    key = ("dyn64" if dyn else m, n, k, a.device.index or 0, variant, "v_amax", v_amax_start)
     compiled = _COMPILED.get(key)
     if compiled is None:
         sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count
@@ -200,6 +225,7 @@ def fp8_cute_mm_swiglu(
     partials = torch.empty(
         (m, swiglu_partial_columns(n)), dtype=torch.float32, device=a.device
     )
+    dyn = m % 64 == 0
     cute_a = from_dlpack(a.unsqueeze(-1), assumed_align=16)
     cute_b = from_dlpack(b.T.unsqueeze(-1), assumed_align=16)
     cute_c = from_dlpack(c.unsqueeze(-1), assumed_align=16)
@@ -207,8 +233,21 @@ def fp8_cute_mm_swiglu(
     cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
     cute_partials = from_dlpack(partials, assumed_align=4)
     valid_m = cutlass.Int32(0)
+    if dyn:
+        cute_a = cute_a.mark_compact_shape_dynamic(
+            mode=0, stride_order=(2, 0, 1), divisibility=64
+        )
+        cute_c = cute_c.mark_compact_shape_dynamic(
+            mode=0, stride_order=(2, 0, 1), divisibility=64
+        )
+        cute_sa = cute_sa.mark_compact_shape_dynamic(
+            mode=0, stride_order=(0,), divisibility=64
+        )
+        cute_partials = cute_partials.mark_compact_shape_dynamic(
+            mode=0, divisibility=64
+        )
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
-    key = (m, n, k, a.device.index or 0, variant, "swiglu")
+    key = ("dyn64" if dyn else m, n, k, a.device.index or 0, variant, "swiglu")
     compiled = _COMPILED.get(key)
     if compiled is None:
         sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count

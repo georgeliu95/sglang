@@ -37,20 +37,40 @@ def qknorm_rope_sage_pack_module() -> Module:
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::kv_stats_and_q_boundary",
             ),
             (
+                "kv_stats_and_q_boundary_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::kv_stats_and_q_boundary_partition",
+            ),
+            (
                 "kv_stats_from_v_partials_and_q_boundary",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::kv_stats_from_v_partials_and_q_boundary",
+            ),
+            (
+                "kv_stats_from_v_partials_and_q_boundary_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::kv_stats_from_v_partials_and_q_boundary_partition",
             ),
             (
                 "q_interior_pack",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::q_interior_pack",
             ),
             (
+                "q_interior_pack_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::q_interior_pack_partition",
+            ),
+            (
                 "finalize_and_pack_q_boundary",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::finalize_and_pack_q_boundary",
             ),
             (
+                "finalize_and_pack_q_boundary_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::finalize_and_pack_q_boundary_partition",
+            ),
+            (
                 "quant_kv_fused_band",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::quant_kv_fused_band",
+            ),
+            (
+                "quant_kv_fused_band_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::quant_kv_fused_band_partition",
             ),
             (
                 "gather_final_band_quant_fp8",
@@ -65,8 +85,16 @@ def qknorm_rope_sage_pack_module() -> Module:
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake",
             ),
             (
+                "wire_to_cake_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake_partition",
+            ),
+            (
                 "wire_to_cake_pool",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake_pool",
+            ),
+            (
+                "wire_to_cake_pool_partition",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake_pool_partition",
             ),
         ],
     )

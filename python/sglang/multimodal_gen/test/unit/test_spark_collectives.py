@@ -451,8 +451,8 @@ def test_reserve_places_the_start_up_memory_in_the_host_pool(host, monkeypatch) 
     sp = types.SimpleNamespace(world_size=2, ranks=[0, 1])
     decode = types.SimpleNamespace(world_size=2, ranks=[0, 1])
     need = spark.reserve_host_memory(_h3_args(max_seq=4000), sp, decode)
-    # 4000 rows padded to 4032, 2016 per rank; logits fp32 x (24 * 4 + 32) columns
-    assert needs == [(2, [2016 * 128 * 4, None])]
+    # 4000 rows padded to 4032, capacity_for(4032, 2) = 2048 + 2 * 128 = 2304; logits fp32 x (24 * 4 + 32) columns
+    assert needs == [(2, [2304 * 128 * 4, None])]
     assert ensured == [
         (need, "MiniMax-H3 NCCL-free start-up (declared maximum sequence)")
     ]

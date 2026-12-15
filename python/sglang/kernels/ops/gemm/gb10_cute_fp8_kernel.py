@@ -271,11 +271,10 @@ class Sm120RowwiseGemmKernel:
         mapped_n = local // self.swizzle_size
         mapped_m = group * self.swizzle_size + local % self.swizzle_size
         tail_m = m_tiles % self.swizzle_size
-        if cutlass.const_expr(tail_m != 0):
-            if linear >= n_tiles * full_m:
-                tail_linear = linear - n_tiles * full_m
-                mapped_n = tail_linear // tail_m
-                mapped_m = full_m + tail_linear % tail_m
+        if tail_m != 0 and linear >= n_tiles * full_m:
+            tail_linear = linear - n_tiles * full_m
+            mapped_n = tail_linear // tail_m
+            mapped_m = full_m + tail_linear % tail_m
         return (cute.arch.make_warp_uniform(cutlass.Int32(mapped_m)), cute.arch.make_warp_uniform(cutlass.Int32(mapped_n)), tile_coord[2])
 
     @cute.jit

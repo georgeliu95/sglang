@@ -29,6 +29,7 @@ def check_prepared_sage_route(
     max_seqlen,
     ulysses_active,
     ring_active,
+    total_rows: int | None = None,
 ):
     def result(reason=None):
         return SimpleNamespace(enabled=reason is None, reason=reason)
@@ -63,7 +64,7 @@ def check_prepared_sage_route(
     world = get_ulysses_parallel_world_size()
     if world not in ((2, 4, 8) if gb10_delivery else (4, 8)) or q.shape[1] % world:
         return result("unsupported Ulysses geometry")
-    total = q.shape[0] * world
+    total = q.shape[0] * world if total_rows is None else int(total_rows)
     cu = cu_seqlens_host
     if (
         cu is None
@@ -90,6 +91,7 @@ def resolve_prepared_sage_route(
     ulysses_active,
     ring_active,
     transport=None,
+    total_rows: int | None = None,
 ):
     """Resolve rank-consistent hardware and packed geometry before exchange."""
     from sglang.multimodal_gen.runtime.distributed import sage_ulysses
@@ -116,6 +118,7 @@ def resolve_prepared_sage_route(
             max_seqlen=max_seqlen,
             ulysses_active=ulysses_active,
             ring_active=ring_active,
+            total_rows=total_rows,
         ),
         group,
     )

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
@@ -516,6 +517,7 @@ def _precompute_rope_cache(
         static_kwargs["rope_cache"] = build(
             static_kwargs["img_position_ids"],
             device=device,
+            row_partition=static_kwargs.get("row_partition"),
         )
     return True
 
@@ -913,12 +915,31 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     server_args=server_args,
                     device=device,
                 )
+            allow_row_partition = False
+            if (
+                subblock_enabled
+                and build_vsa_h3_step_metadata is None
+                and os.environ.get(
+                    "SGLANG_DIFFUSION_DISABLE_PREPARED_SAGE_QKV", "0"
+                ).lower()
+                not in ("1", "true")
+            ):
+                from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
+                    SubBlockSparseSchedule,
+                )
+
+                _sched = SubBlockSparseSchedule.from_server_args()
+                allow_row_partition = bool(
+                    _sched.quantize_before_a2a
+                    and _sched.dense_compute_mode != "bf16"
+                )
             positive = MiniMaxH3DenoiseBranch(
                 packed=packed,
                 text_embeddings=emb["hidden_states"],
                 token_tags=tags,
                 video_query_indices=video_query_indices,
                 device=device,
+                allow_row_partition=allow_row_partition,
             )
             _precompute_refined_prompt_embeds(
                 model,
@@ -991,9 +1012,26 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 ) as progress_bar,
             ):
 
+                feedback_on = (
+                    positive.row_partition is not None
+                    and not os.environ.get("SGLANG_H3_ROW_PARTITION")
+                )
+                if feedback_on:
+                    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+                        gb10_head_pipeline as _ghp,
+                    )
+
+                    _ghp.begin_request_timing(sample_every=4)
+
                 def on_step(_step, _video_rows, _audio_rows):
                     self.check_cancelled(batch)
                     progress_bar.update()
+                    if feedback_on:
+                        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+                            gb10_head_pipeline as _ghp,
+                        )
+
+                        _ghp.note_step_boundary()
                     if not batch.is_warmup:
                         self.step_profile()
 
@@ -1009,41 +1047,74 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                             step, _target_rows_to_latents(ctx, target_rows.clone())
                         )
 
-                video_rows, audio_rows = minimax_h3_denoise_loop(
-                    # Neither a warmup nor a compile prewarm is the request an
-                    # export run writes out.
-                    adaln_export=not (
-                        batch.is_warmup or batch.extra.get("server_internal_prewarm")
-                    ),
-                    model=model,
-                    model_forward=partial(
-                        self._forward_dit,
-                        packed_branches={},
-                        batch=batch,
+                try:
+                    video_rows, audio_rows = minimax_h3_denoise_loop(
+                        # Neither a warmup nor a compile prewarm is the request an
+                        # export run writes out.
+                        adaln_export=not (
+                            batch.is_warmup
+                            or batch.extra.get("server_internal_prewarm")
+                        ),
+                        model=model,
+                        model_forward=partial(
+                            self._forward_dit,
+                            packed_branches={},
+                            batch=batch,
+                            attn_metadata=attn_metadata,
+                            build_vsa_h3_step_metadata=build_vsa_h3_step_metadata,
+                            num_steps=len(sigmas_video) - 1,
+                        ),
+                        positive=positive,
+                        initial_video_rows=initial_video,
+                        initial_audio_rows=initial_audio,
+                        keyframe_cond_rows=ctx.cond_rows,
+                        audio_ref_rows=ctx.audio_ref_rows,
+                        sigmas_video=sigmas_video,
+                        sigmas_audio=[float(v) for v in ctx.sigmas["audio"]],
+                        device=device,
+                        imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),
+                        audio_cond_noise_aug_for_inference=float(audio_noise_aug),
                         attn_metadata=attn_metadata,
-                        build_vsa_h3_step_metadata=build_vsa_h3_step_metadata,
-                        num_steps=len(sigmas_video) - 1,
-                    ),
-                    positive=positive,
-                    initial_video_rows=initial_video,
-                    initial_audio_rows=initial_audio,
-                    keyframe_cond_rows=ctx.cond_rows,
-                    audio_ref_rows=ctx.audio_ref_rows,
-                    sigmas_video=sigmas_video,
-                    sigmas_audio=[float(v) for v in ctx.sigmas["audio"]],
-                    device=device,
-                    imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),
-                    audio_cond_noise_aug_for_inference=float(audio_noise_aug),
-                    attn_metadata=attn_metadata,
-                    on_step=on_step,
-                    step_profiler=partial(
-                        self._profile_denoising_step,
-                        batch=batch,
-                    ),
-                    rollout_ctx=rollout_ctx,
-                    renoise_generator=renoise_generator,
-                    on_denoised=on_denoised if previewer is not None else None,
-                )
+                        on_step=on_step,
+                        step_profiler=partial(
+                            self._profile_denoising_step,
+                            batch=batch,
+                        ),
+                        rollout_ctx=rollout_ctx,
+                        renoise_generator=renoise_generator,
+                        on_denoised=on_denoised if previewer is not None else None,
+                    )
+                except BaseException:
+                    if feedback_on:
+                        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+                            gb10_head_pipeline as _ghp,
+                        )
+
+                        _ghp.finish_request_timing()
+                    raise
+                if feedback_on:
+                    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse import (
+                        gb10_head_pipeline as _ghp,
+                    )
+                    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+                        get_row_partition_controller,
+                    )
+
+                    _samples = _ghp.finish_request_timing()
+                    _inst = _ghp.active_pipeline()
+                    if _inst is not None and _samples:
+                        _cu = positive.static_kwargs["packed_seq_params"][
+                            "cu_seqlens_q_host"
+                        ]
+                        _part = positive.row_partition
+                        get_row_partition_controller().update(
+                            seq_len=_part.total,
+                            world=_part.world,
+                            used=int(_cu[1]),
+                            local_samples_ms=_samples,
+                            local_rows=_part.rows(_inst.rank),
+                            gloo_group=_inst.group,
+                        )
                 if rollout_ctx is not None:
                     batch.rollout_trajectory_data = (
                         rollout_ctx.collector.build_trajectory_data()

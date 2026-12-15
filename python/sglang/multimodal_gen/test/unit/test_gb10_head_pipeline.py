@@ -702,3 +702,210 @@ def test_gather_all_bands_quant_fp8_matches_final_band_bit_exact():
         )
         assert torch.equal(ref_q, got_q)
         assert torch.equal(ref_s, got_s)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] != 12,
+    reason="partition CUDA Sage pack + wire_to_cake requires SM12x CUDA",
+)
+def test_partition_cuda_pack_and_wire_to_cake_matches_reference_bit_exact():
+    """Uneven 64-aligned partition CUDA QK-norm/RoPE/Sage-pack + wire_to_cake_pool must match Triton reference bit-for-bit."""
+    from sglang.kernels.ops.diffusion import fused_inplace_qknorm_rope
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+        chunk_count,
+        qknorm_rope_sage_pack_module,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.cake_prepost_kernels import (
+        _pool_prequantized,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline import (
+        band_chunk_bytes,
+        band_order,
+        band_stats,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline_kernels import (
+        AlignedV2GStats,
+        CakeOperands,
+        quant_and_pack_strided,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+        RowPartition,
+    )
+
+    mod = qknorm_rope_sage_pack_module()
+    device = torch.device("cuda")
+    counts = (128, 192, 256, 128)
+    world = len(counts)
+    heads = 16
+    local_heads = heads // world
+    dim = 128
+    capacity = 256
+    total = sum(counts)
+    used = 670
+    part = RowPartition.from_counts(counts, capacity=capacity)
+    offsets_dev = part.offsets_tensor(device=device, dtype=torch.int32)
+    chunk_bytes = band_chunk_bytes(capacity, 1, dim)
+
+    g = torch.Generator(device=device).manual_seed(20261215)
+    q_all = torch.randn((total, heads, dim), device=device, dtype=torch.bfloat16, generator=g)
+    k_all = torch.randn((total, heads, dim), device=device, dtype=torch.bfloat16, generator=g)
+    v_all = torch.randn((total, heads, dim), device=device, dtype=torch.bfloat16, generator=g)
+    q_w = torch.randn((dim,), device=device, dtype=torch.bfloat16, generator=g)
+    k_w = torch.randn((dim,), device=device, dtype=torch.bfloat16, generator=g)
+    cos_sin = torch.randn((total + 16, 96), device=device, dtype=torch.bfloat16, generator=g)
+    pos_all = torch.arange(total, device=device, dtype=torch.int32)
+    eps = 1e-6
+
+    # Reference path across all ranks: fused_inplace_qknorm_rope + pure-PyTorch stats + Triton strided pack.
+    ref_k_sums, ref_v_amaxes = [], []
+    ref_q_amax = []
+    ref_q_ranks, ref_k_ranks, ref_v_ranks = [], [], []
+    for r in range(world):
+        s, e = part.start(r), part.stop(r)
+        nr = e - s
+        qr, kr, vr = q_all[s:e].clone(), k_all[s:e].clone(), v_all[s:e].clone()
+        fused_inplace_qknorm_rope(
+            qr, kr, q_w, k_w, cos_sin, pos_all[s:e].contiguous(),
+            is_neox=True, eps=eps, head_dim=dim, rope_dim=96, round_norm_before_rope=True,
+        )
+        lu = max(0, min(nr, used - s))
+        if lu < nr:
+            qr[lu:].zero_()
+            kr[lu:].zero_()
+            vr[lu:].zero_()
+        ref_k_sums.append(kr.float().sum(dim=0))
+        ref_v_amaxes.append(vr.float().abs().amax(dim=0))
+        q_slots = (nr + 62) // 32
+        qa = torch.zeros((1, heads, q_slots), dtype=torch.float32, device=device)
+        qa[0, :, : nr // 32] = (
+            qr.float().abs().view(nr // 32, 32, heads, dim).amax(dim=(1, 3)).T.clamp(min=1e-7)
+        )
+        ref_q_amax.append(qa)
+        ref_q_ranks.append(qr)
+        ref_k_ranks.append(kr)
+        ref_v_ranks.append(vr)
+    ref_k_mean = (torch.stack(ref_k_sums, dim=0).sum(dim=0) / float(used)).to(torch.bfloat16)[None].contiguous()
+    ref_v_scale = (torch.stack(ref_v_amaxes, dim=0).amax(dim=0) / 2.25)[None].contiguous()
+    order = torch.tensor(band_order(local_heads, world), device=device)
+    ref_wires = [
+        [torch.zeros((world, chunk_bytes), dtype=torch.uint8, device=device) for _ in range(local_heads)]
+        for _ in range(world)
+    ]
+    for r in range(world):
+        s, e = part.start(r), part.stop(r)
+        nr = e - s
+        lu = max(0, min(nr, used - s))
+        kd = (ref_k_ranks[r].float() - ref_k_mean[0].float()).abs()
+        if lu < nr:
+            kd[lu:].zero_()
+        k_slots = (nr + 126) // 64
+        ka = torch.zeros((1, heads, k_slots), dtype=torch.float32, device=device)
+        ka[0, :, : nr // 64] = (
+            kd.view(nr // 64, 64, heads, dim).amax(dim=(1, 3)).T.clamp(min=1e-7)
+        )
+        st = AlignedV2GStats(
+            k_mean_global=ref_k_mean,
+            v_scale_global=ref_v_scale,
+            q_amax_final=ref_q_amax[r],
+            k_amax_final=ka,
+        )
+        per_band = band_stats(st, local_heads, world, order)
+        for b in range(local_heads):
+            h_slice = slice(b, None, local_heads)
+            quant_and_pack_strided(
+                ref_q_ranks[r][None][:, :, h_slice],
+                ref_k_ranks[r][None][:, :, h_slice],
+                ref_v_ranks[r][None][:, :, h_slice],
+                per_band[b],
+                ref_wires[r][b],
+                world,
+            )
+
+    # Fused CUDA partition path across all ranks.
+    cuda_send_stats = []
+    cuda_wires = [
+        [torch.zeros((world, chunk_bytes), dtype=torch.uint8, device=device) for _ in range(local_heads)]
+        for _ in range(world)
+    ]
+    cuda_q_ranks, cuda_k_ranks, cuda_v_ranks = [], [], []
+    cuda_ptrs = []
+    for r in range(world):
+        s, e = part.start(r), part.stop(r)
+        nr = e - s
+        qr, kr, vr = q_all[s:e].clone(), k_all[s:e].clone(), v_all[s:e].clone()
+        ptrs = torch.tensor([w.data_ptr() for w in cuda_wires[r]], dtype=torch.int64, device=device)
+        kp = torch.empty((heads, chunk_count(nr), dim), dtype=torch.float32, device=device)
+        vp = torch.empty_like(kp)
+        ss = torch.empty((heads * (6 * dim + 2),), dtype=torch.float32, device=device)
+        mod.kv_stats_and_q_boundary_partition(
+            qr, kr, vr, q_w, k_w, cos_sin, pos_all[s:e].contiguous(),
+            ptrs, kp, vp, ss, r, world, used, s, capacity, eps,
+        )
+        mod.q_interior_pack_partition(
+            qr, q_w, cos_sin, pos_all[s:e].contiguous(),
+            ptrs, r, world, used, s, capacity, eps,
+        )
+        cuda_send_stats.append(ss)
+        cuda_q_ranks.append(qr)
+        cuda_k_ranks.append(kr)
+        cuda_v_ranks.append(vr)
+        cuda_ptrs.append(ptrs)
+    cuda_gathered = torch.cat(cuda_send_stats, dim=0)
+    for r in range(world):
+        s, e = part.start(r), part.stop(r)
+        km = torch.empty((1, heads, dim), dtype=torch.bfloat16, device=device)
+        vs = torch.empty((1, heads, dim), dtype=torch.float32, device=device)
+        qb = torch.empty((heads, 2), dtype=torch.float32, device=device)
+        kb = torch.empty((heads, 2), dtype=torch.float32, device=device)
+        mod.finalize_and_pack_q_boundary_partition(
+            cuda_gathered, cuda_q_ranks[r], cuda_ptrs[r], km, vs, qb, kb,
+            offsets_dev, r, world, used, s, capacity,
+        )
+        for b in range(local_heads):
+            mod.quant_kv_fused_band_partition(
+                cuda_k_ranks[r], cuda_v_ranks[r], km, kb, vs, cuda_wires[r][b],
+                b, r, world, used, s, capacity,
+            )
+
+    # Simulate All-to-All for band 0 on rank 2 and compare wire_to_cake_pool_partition vs CakeOperands.fill + _pool_prequantized.
+    dest_rank = 2
+    band_idx = 0
+    ref_recv = torch.stack([ref_wires[src][band_idx][dest_rank] for src in range(world)], dim=0).contiguous()
+    cuda_recv = torch.stack([cuda_wires[src][band_idx][dest_rank] for src in range(world)], dim=0).contiguous()
+    # Poison own row in recv to prove own buffer is read.
+    cuda_recv[dest_rank].fill_(0xAB)
+    ref_recv[dest_rank].fill_(0xCD)
+
+    ref_cake = CakeOperands(world, part, 1, used, device)
+    rq, rk, rv, rqs, rks = ref_cake.fill(ref_recv, ref_wires[dest_rank][band_idx], dest_rank)
+    scale = (128 ** -0.5) * 1.4426950408889634
+    blocks = -(-used // 64)
+    nq = blocks * 4
+    ref_pq = torch.empty((1, nq, dim), dtype=torch.bfloat16, device=device)
+    ref_pk = torch.empty_like(ref_pq)
+    qp, kp = rq.permute(0, 2, 1, 3), rk.permute(0, 2, 1, 3)
+    _pool_prequantized[(nq, 1)](
+        qp, kp, rks, ref_pq, ref_pk,
+        *qp.stride()[:3], *kp.stride()[:3], *rks.stride()[:2],
+        used, 1, nq, nq, 16, 16, scale, num_warps=1,
+    )
+
+    got_cake = CakeOperands(world, part, 1, used, device)
+    got_pq = torch.empty_like(ref_pq)
+    got_pk = torch.empty_like(ref_pk)
+    mod.wire_to_cake_pool_partition(
+        cuda_recv, cuda_wires[dest_rank][band_idx],
+        got_cake.q.view(torch.uint8), got_cake.k.view(torch.uint8), got_cake.v.view(torch.uint8),
+        got_cake.q_scale, got_cake.k_scale, got_pq, got_pk,
+        offsets_dev, capacity, total, used, dest_rank, scale,
+    )
+
+    assert torch.equal(rq, got_cake.q)
+    assert torch.equal(rk, got_cake.k)
+    assert torch.equal(rv.view(torch.uint8), got_cake.v.view(torch.uint8))
+    assert torch.equal(rqs, got_cake.q_scale)
+    assert torch.equal(rks, got_cake.k_scale)
+    assert torch.equal(ref_pq, got_pq)
+    assert torch.equal(ref_pk, got_pk)

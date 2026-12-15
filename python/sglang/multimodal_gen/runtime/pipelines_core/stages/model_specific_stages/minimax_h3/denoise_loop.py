@@ -11,6 +11,7 @@ Euler update on the target rows; see ``minimax_h3_image_denoise_loop``.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -158,15 +159,18 @@ def _build_local_embedding_layout(
     world_size: int,
     rank: int,
     device: torch.device,
+    row_start: int | None = None,
+    row_stop: int | None = None,
 ) -> dict[str, torch.Tensor | int]:
-    if seq_len % world_size:
-        raise ValueError(
-            f"packed seq_len {seq_len} not divisible by the combined "
-            f"sequence-parallel world size {world_size}"
-        )
-    local_seq_len = seq_len // world_size
-    row_start = rank * local_seq_len
-    row_stop = row_start + local_seq_len
+    if row_start is None or row_stop is None:
+        if seq_len % world_size:
+            raise ValueError(
+                f"packed seq_len {seq_len} not divisible by the combined "
+                f"sequence-parallel world size {world_size}"
+            )
+        local_seq_len = seq_len // world_size
+        row_start = rank * local_seq_len
+        row_stop = row_start + local_seq_len
 
     def local_ids(pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         source_ids = torch.nonzero(
@@ -214,6 +218,7 @@ class MiniMaxH3DenoiseBranch:
         token_tags: torch.Tensor,
         device: torch.device,
         video_query_indices: torch.Tensor | None = None,
+        allow_row_partition: bool = False,
     ) -> None:
         seq_len = int(packed["seq_len"])
         self.seq_len = seq_len
@@ -302,9 +307,44 @@ class MiniMaxH3DenoiseBranch:
             if video_query_indices is not None
             else None
         )
-        local_seq_len = seq_len // sp_world_size
-        local_row_start = sp_rank * local_seq_len
-        local_row_stop = local_row_start + local_seq_len
+        self.row_partition = None
+        if allow_row_partition and ulysses_world_size in (2, 4, 8) and ring_world_size == 1:
+            from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+                get_sp_group,
+            )
+            from sglang.multimodal_gen.runtime.distributed.spark_collectives import (
+                nccl_free,
+            )
+            from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+                _group_supports_head_pipeline,
+            )
+
+            pinned_env = os.environ.get("SGLANG_H3_ROW_PARTITION")
+            group = get_sp_group().ulysses_group
+            if (
+                group is not None
+                and nccl_free()
+                and (pinned_env or os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1")
+                and _group_supports_head_pipeline(group)
+            ):
+                from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
+                    get_row_partition_controller,
+                    resolve_row_partition,
+                )
+
+                self.row_partition = resolve_row_partition(
+                    seq_len,
+                    ulysses_world_size,
+                    int(cu[1]),
+                    controller=None if pinned_env else get_row_partition_controller(),
+                )
+        if self.row_partition is not None:
+            local_row_start = self.row_partition.start(ulysses_rank)
+            local_row_stop = self.row_partition.stop(ulysses_rank)
+        else:
+            local_seq_len = seq_len // sp_world_size
+            local_row_start = sp_rank * local_seq_len
+            local_row_stop = local_row_start + local_seq_len
         self.local_row_slice = slice(local_row_start, local_row_stop)
         self.block_token_tags = (
             token_tags_host[local_row_start:local_row_stop].clamp(min=0).to(device)
@@ -325,6 +365,7 @@ class MiniMaxH3DenoiseBranch:
             "audio_pos_info": {"position_ids": self.audio_pos_dev},
             "text_pos_info": {"position_ids": text_pos_dev},
             "img_pos_for_infer_output_info": {"position_ids": self.img_target_seq_idx},
+            "row_partition": self.row_partition,
             "local_embedding_layout": _build_local_embedding_layout(
                 seq_len=seq_len,
                 text_pos=text_pos,
@@ -333,6 +374,8 @@ class MiniMaxH3DenoiseBranch:
                 world_size=sp_world_size,
                 rank=sp_rank,
                 device=device,
+                row_start=local_row_start,
+                row_stop=local_row_stop,
             ),
             "packed_seq_params": {
                 "cu_seqlens_q": cu.to(device),
