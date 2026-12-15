@@ -110,28 +110,117 @@ class FeedForward(nn.Module):
         )
 
         self.w2 = nn.Linear(inner_dim, dim_out, bias=bias)
+        self._w1_swiglu_reordered = False
+        self._register_state_dict_hook(self._export_canonical_w1_state_dict)
+        self.w1.weight.weight_loader = self._load_w1_param
+        if self.w1.bias is not None:
+            self.w1.bias.weight_loader = self._load_w1_param
+
+    def _load_w1_param(
+        self, param: nn.Parameter, loaded_weight: torch.Tensor
+    ) -> None:
+        self._restore_w1_canonical_layout()
+        if param.shape != loaded_weight.shape:
+            raise ValueError(
+                f"Shape mismatch for FeedForward.w1 parameter: "
+                f"model={param.shape}, loaded={loaded_weight.shape}"
+            )
+        param.data.copy_(loaded_weight.to(device=param.device, dtype=param.dtype))
+
+    @staticmethod
+    def _export_canonical_w1_state_dict(module, destination, prefix, local_metadata):
+        if not module._w1_swiglu_reordered:
+            return destination
+        from sglang.kernels.ops.gemm.gb10_cute_fp16 import swiglu_uninterleave_rows
+
+        for suffix in ("w1.weight", "w1.bias"):
+            key = prefix + suffix
+            tensor = destination.get(key)
+            if tensor is not None:
+                destination[key] = swiglu_uninterleave_rows(tensor)
+        return destination
+
+    def _restore_w1_canonical_layout(self) -> None:
+        if not self._w1_swiglu_reordered:
+            return
+        from sglang.kernels.ops.gemm.gb10_cute_fp16 import swiglu_uninterleave_rows
+
+        self.w1.weight.data.copy_(swiglu_uninterleave_rows(self.w1.weight.data))
+        if self.w1.bias is not None:
+            self.w1.bias.data.copy_(swiglu_uninterleave_rows(self.w1.bias.data))
+        self._w1_swiglu_reordered = False
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._restore_w1_canonical_layout()
+        return super()._load_from_state_dict(*args, **kwargs)
+
+    def _try_gb10_cute_fp16_swiglu(
+        self, hidden_states: torch.Tensor, *, allow_fused_swiglu: bool
+    ) -> torch.Tensor | None:
+        if (
+            not allow_fused_swiglu
+            or not self.use_gated
+            or not isinstance(self.act_fn, nn.SiLU)
+            or self.training
+            or torch.is_grad_enabled()
+            or self.w1._forward_pre_hooks
+            or self.w1._forward_hooks
+            or not hidden_states.is_contiguous()
+        ):
+            return None
+        from sglang.kernels.ops.gemm import gb10_cute_fp16 as g
+
+        x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if not g.eligible(x2d, self.w1.weight, self.w1.bias):
+            return None
+        if not self._w1_swiglu_reordered:
+            order = g.swiglu_interleave_order(
+                self.w1.weight.shape[0], self.w1.weight.device
+            )
+            self.w1.weight.data.copy_(self.w1.weight.data[order])
+            self.w1.weight.weight_loader = self._load_w1_param
+            if self.w1.bias is not None:
+                self.w1.bias.data.copy_(self.w1.bias.data[order])
+                self.w1.bias.weight_loader = self._load_w1_param
+            self._w1_swiglu_reordered = True
+        out2d = g.fp16_cute_mm_swiglu(x2d, self.w1.weight, self.w1.bias)
+        return out2d.view(*hidden_states.shape[:-1], out2d.shape[-1])
 
     def forward(
-        self, hidden_states: torch.Tensor, *, defer_bias: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        defer_bias: bool = False,
+        allow_fused_swiglu: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
-        hidden_states = self.w1(hidden_states)
-
-        if self.use_gated:
-            if (
-                isinstance(self.act_fn, nn.SiLU)
-                and hidden_states.is_cuda
-                and hidden_states.dtype in (torch.float16, torch.bfloat16)
-                and hidden_states.is_contiguous()
-                and hidden_states.shape[-1] % 32 == 0
-            ):
-                hidden_states = silu_and_mul_with_activation_rounding(hidden_states)
-            elif self.silu_and_mul is not None:
-                hidden_states = self.silu_and_mul(hidden_states)
-            else:
-                gate, hidden_states = hidden_states.chunk(2, dim=-1)
-                hidden_states = self.act_fn(gate).mul_(hidden_states)
+        fused = self._try_gb10_cute_fp16_swiglu(
+            hidden_states, allow_fused_swiglu=allow_fused_swiglu
+        )
+        if fused is not None:
+            hidden_states = fused
         else:
-            hidden_states = self.act_fn(hidden_states)
+            hidden_states = self.w1(hidden_states)
+            if self._w1_swiglu_reordered:
+                from sglang.kernels.ops.gemm.gb10_cute_fp16 import swiglu_uninterleave
+
+                hidden_states = swiglu_uninterleave(hidden_states)
+
+            if self.use_gated:
+                if (
+                    isinstance(self.act_fn, nn.SiLU)
+                    and hidden_states.is_cuda
+                    and hidden_states.dtype in (torch.float16, torch.bfloat16)
+                    and hidden_states.is_contiguous()
+                    and hidden_states.shape[-1] % 32 == 0
+                ):
+                    hidden_states = silu_and_mul_with_activation_rounding(hidden_states)
+                elif self.silu_and_mul is not None:
+                    hidden_states = self.silu_and_mul(hidden_states)
+                else:
+                    gate, hidden_states = hidden_states.chunk(2, dim=-1)
+                    hidden_states = self.act_fn(gate).mul_(hidden_states)
+            else:
+                hidden_states = self.act_fn(hidden_states)
 
         if defer_bias:
             return _unfused_bias_linear_split(self.w2, hidden_states)
@@ -287,7 +376,13 @@ class TransformerBlock(nn.Module):
                 self.norm2.eps,
                 out_dtype=out_dtype or torch.float32,
             )
-            pending, next_bias = self.ff(normed, defer_bias=True)
+            pending, next_bias = self.ff(
+                normed,
+                defer_bias=True,
+                allow_fused_swiglu=not (
+                    self._forward_pre_hooks or self._forward_hooks
+                ),
+            )
             # the next block consumes scale/bias after offload post-hooks release
             # this block's storage, so keep independent copies across that boundary
             scale = self.scale2.clone() if self._forward_hooks else self.scale2

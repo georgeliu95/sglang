@@ -400,3 +400,206 @@ def test_tiles_fp16_env_and_empty_rank_placeholder_dtype(monkeypatch):
         vae, torch.zeros(1, 24, 7, 1, 1), dtype=torch.float16
     )
     assert like.shape == (1, 3, 28, 16, 16) and like.dtype == torch.float16
+
+
+def test_feedforward_swiglu_uninterleave_fallback_and_state_dict_reset():
+    """After in-place w1 SwiGLU reorder, fallback, post-pack state_dict round-trip, and partial load_state_dict stay canonical."""
+    from sglang.kernels.ops.gemm.gb10_cute_fp16 import (
+        swiglu_interleave_order,
+        swiglu_uninterleave,
+        swiglu_uninterleave_rows,
+    )
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.base_module import (
+        FeedForward,
+    )
+
+    torch.manual_seed(17)
+    ff = FeedForward(dim=128, mult=1, activation_fn="silu", bias=True, use_gated=True).eval()
+    x = torch.randn(2, 5, 128)
+    with torch.no_grad():
+        ref = ff(x)
+
+    order = swiglu_interleave_order(ff.w1.weight.shape[0], ff.w1.weight.device)
+    canonical_w1 = ff.w1.weight.data.clone()
+    canonical_b1 = ff.w1.bias.data.clone()
+    ff.w1.weight.data.copy_(ff.w1.weight.data[order])
+    ff.w1.bias.data.copy_(ff.w1.bias.data[order])
+    ff._w1_swiglu_reordered = True
+
+    with torch.no_grad():
+        fallback_out = ff(x)
+    torch.testing.assert_close(fallback_out, ref, atol=1e-5, rtol=1e-5)
+
+    # Round-trip sanity on swiglu_uninterleave and swiglu_uninterleave_rows.
+    v = torch.arange(256, dtype=torch.float32).view(1, 256)
+    assert torch.equal(swiglu_uninterleave(v[:, order]), v)
+    assert torch.equal(swiglu_uninterleave_rows(ff.w1.weight.data), canonical_w1)
+    assert torch.equal(swiglu_uninterleave_rows(ff.w1.bias.data), canonical_b1)
+
+    # state_dict() taken AFTER interleaving exports canonical checkpoint weights.
+    exported = {k: v.clone() for k, v in ff.state_dict().items()}
+    assert torch.equal(exported["w1.weight"], canonical_w1)
+    assert torch.equal(exported["w1.bias"], canonical_b1)
+    assert ff._w1_swiglu_reordered  # live weights remain packed
+
+    # Partial load_state_dict (w2-only) restores w1 to canonical layout cleanly.
+    ff.load_state_dict({"w2.bias": exported["w2.bias"]}, strict=False)
+    assert not ff._w1_swiglu_reordered
+    assert torch.equal(ff.w1.weight.data, canonical_w1)
+    assert torch.equal(ff.w1.bias.data, canonical_b1)
+    with torch.no_grad():
+        torch.testing.assert_close(ff(x), ref, atol=1e-5, rtol=1e-5)
+
+    # Full post-pack checkpoint round-trip into a fresh FeedForward matches reference.
+    ff2 = FeedForward(dim=128, mult=1, activation_fn="silu", bias=True, use_gated=True).eval()
+    ff2.load_state_dict(exported)
+    with torch.no_grad():
+        torch.testing.assert_close(ff2(x), ref, atol=1e-5, rtol=1e-5)
+
+    # Runtime weight update via WeightsUpdater.load_weights_into_model after
+    # assign=True parameter replacement and dtype cast with distinct replacement
+    # weights must restore canonical layout and apply the new weights.
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        load_weights_into_model,
+    )
+
+    ff.load_state_dict(exported, assign=True)
+    ff.to(dtype=torch.bfloat16)
+    x_bf16 = x.to(dtype=torch.bfloat16)
+    new_w1 = torch.randn_like(ff.w1.weight) * 0.1
+    ff_expected = FeedForward(
+        dim=128, mult=1, activation_fn="silu", bias=True, use_gated=True
+    ).eval()
+    ff_expected.load_state_dict(
+        {**exported, "w1.weight": new_w1.to(dtype=torch.float32)}
+    )
+    ff_expected.to(dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected_updated = ff_expected(x_bf16)
+
+    # Emulate packing (including loader rebinding on replaced Parameter objects).
+    ff.w1.weight.data.copy_(ff.w1.weight.data[order])
+    ff.w1.weight.weight_loader = ff._load_w1_param
+    ff.w1.bias.data.copy_(ff.w1.bias.data[order])
+    ff.w1.bias.weight_loader = ff._load_w1_param
+    ff._w1_swiglu_reordered = True
+    load_weights_into_model(
+        [("w1.weight", new_w1.float())],
+        dict(ff.named_parameters()),
+        module_name="FeedForward",
+    )
+    assert not ff._w1_swiglu_reordered
+    assert torch.equal(ff.w1.weight.data, new_w1)
+    assert torch.equal(ff.w1.bias.data, canonical_b1.to(dtype=torch.bfloat16))
+    with torch.no_grad():
+        torch.testing.assert_close(ff(x_bf16), expected_updated, atol=1e-2, rtol=1e-2)
+
+    # Enclosing TransformerBlock must allow fused SwiGLU only when fused_norm=True and no offload hooks exist.
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
+        base_module as bm,
+    )
+
+    block = bm.TransformerBlock(
+        heads=2,
+        dim_head=64,
+        embed_dim=128,
+        norm_type="rms_norm",
+        ffn_activation_fn="silu",
+        ffn_use_gated=True,
+        use_scale=True,
+        bias=True,
+    ).eval()
+    seen_allow: list[bool] = []
+    block.attn.forward = lambda h, rope: h
+    block.ff.forward = lambda h, *, defer_bias=False, allow_fused_swiglu=False: (
+        seen_allow.append(allow_fused_swiglu) or ((h, None) if defer_bias else h)
+    )
+    with (
+        mock.patch.object(bm.diffusion_ops, "h3_vae_rmsnorm", lambda h, w, eps, dt=None: h),
+        mock.patch.object(
+            bm.diffusion_ops,
+            "h3_vae_scale_add_rmsnorm",
+            lambda res, x_, sc, w, eps, out_dtype=None, bias=None: (res, x_),
+        ),
+        torch.no_grad(),
+    ):
+        block(x, None, fused_norm=False)
+        block(x, None, fused_norm=True)
+        hook = block.register_forward_pre_hook(lambda m, inp: None)
+        try:
+            block(x, None, fused_norm=True)
+        finally:
+            hook.remove()
+    assert seen_allow == [False, True, False]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() != (12, 1),
+    reason="GB10 CuTe FP16 SwiGLU GEMM requires SM121 CUDA",
+)
+def test_gb10_cute_fp16_swiglu_matches_reference_dynamic_m():
+    """Fused CuTe FP16 GEMM+bias+SwiGLU compiles once for dynamic M and matches unfused FP16 linear + rounded SwiGLU."""
+    from sglang.kernels.ops.activation.activation import (
+        silu_and_mul_with_activation_rounding,
+    )
+    from sglang.kernels.ops.gemm import gb10_cute_fp16 as g
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.base_module import (
+        FeedForward,
+    )
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(20261215)
+    n, k = 1024, 256
+    w = (torch.randn((n, k), device=device, dtype=torch.float16, generator=gen) * 0.05).contiguous()
+    b = (torch.randn((n,), device=device, dtype=torch.float16, generator=gen) * 0.1).contiguous()
+    order = g.swiglu_interleave_order(n, device)
+    w_int = w[order].contiguous()
+    b_int = b[order].contiguous()
+
+    # Exact activation-rounding check via zero GEMM input + bias-only gate=1.0, up=5.0:
+    # rounded SiLU produces 3.654296875; delayed rounding would produce 3.65625.
+    a_zero = torch.zeros((512, k), device=device, dtype=torch.float16)
+    b_exact = torch.cat(
+        [
+            torch.ones((n // 2,), device=device, dtype=torch.float16),
+            torch.full((n // 2,), 5.0, device=device, dtype=torch.float16),
+        ]
+    )
+    got_exact = g.fp16_cute_mm_swiglu(a_zero, w_int, b_exact[order].contiguous())
+    ref_exact = silu_and_mul_with_activation_rounding(
+        torch.nn.functional.linear(a_zero, w, b_exact)
+    )
+    assert torch.equal(got_exact, ref_exact)
+
+    for use_bias in (True, False):
+        compiled_before = len(g._COMPILED)
+        for m in (513, 5391, 7188):
+            a = torch.randn((m, k), device=device, dtype=torch.float16, generator=gen).contiguous()
+            ref_lin = torch.nn.functional.linear(a, w, b if use_bias else None)
+            ref = silu_and_mul_with_activation_rounding(ref_lin)
+            got = g.fp16_cute_mm_swiglu(a, w_int, b_int if use_bias else None)
+            assert got.shape == ref.shape and got.dtype == torch.float16
+            # FP32 K-accumulation order differs by at most 1-2 FP16 ULP (~1e-3).
+            torch.testing.assert_close(got, ref, atol=2e-3, rtol=2e-3)
+        # Dynamic M shares a single compiled entry across all M values (after initial build).
+        assert len(g._COMPILED) <= compiled_before + 1
+
+    # End-to-end FeedForward check (parameters still have requires_grad=True under eval/no_grad).
+    ff = FeedForward(dim=256, mult=2, activation_fn="silu", bias=True, use_gated=True).to(
+        device=device, dtype=torch.float16
+    ).eval()
+    x_big = torch.randn((3, 200, 256), device=device, dtype=torch.float16, generator=gen)
+    x_small = torch.randn((1, 16, 256), device=device, dtype=torch.float16, generator=gen)
+    with torch.no_grad():
+        ref_big = ff.w2(silu_and_mul_with_activation_rounding(ff.w1(x_big)))
+        ref_small = ff.w2(silu_and_mul_with_activation_rounding(ff.w1(x_small)))
+
+        got_big = ff(x_big, allow_fused_swiglu=True)
+        assert ff._w1_swiglu_reordered
+        got_small = ff(x_small, allow_fused_swiglu=True)
+        got_exact_gate = ff(x_big, allow_fused_swiglu=False)
+    torch.testing.assert_close(got_big, ref_big, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(got_small, ref_small, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(got_exact_gate, ref_big, atol=2e-3, rtol=2e-3)
