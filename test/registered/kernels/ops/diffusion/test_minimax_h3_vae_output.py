@@ -269,6 +269,50 @@ def test_tile_assembly_kernel_matches_the_eager_chain(layout):
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_tile_assembly_half_inputs_and_slot_order_match_eager(monkeypatch, dtype):
+    """Half tiles promoted in registers and indexed out of a padded gather
+    buffer match ``tile.float()`` + eager FP32 assembly bit for bit without
+    copying or upcasting the tiles first."""
+    vae = _h3_tiny_vae()
+    gate = BitExactFusionGate("test tile assemble", per_signature=True)
+    monkeypatch.setattr(h3_klvae, "_TILE_ASSEMBLE_FUSION", gate)
+    torch.manual_seed(0)
+    i_max, j_max = 3, 4
+    num_tiles = i_max * j_max
+    size = 48
+    y_overlap, x_overlap = [12, 16], [8, 12, 16]
+    # Simulate an 8-rank padded gather buffer with 2 slots/rank (16 slots for 12 tiles).
+    gathered = torch.randn(16, 1, 3, 4, size, size, device="cuda", dtype=dtype) * 3
+    order = tuple((idx * 5 + 3) % 16 for idx in range(num_tiles))
+    assert len(set(order)) == num_tiles
+    rows_half = [
+        [gathered[order[i * j_max + j]] for j in range(j_max)] for i in range(i_max)
+    ]
+    rows_fp32 = [[tile.float() for tile in row] for row in rows_half]
+    reference = vae._assemble_tiles_eager(rows_fp32, y_overlap, x_overlap)
+
+    direct = h3_vae_assemble_tiles(
+        gathered, i_max, j_max, tuple(y_overlap), tuple(x_overlap), tile_order=order
+    )
+    assert direct.dtype == torch.float32
+    assert torch.equal(direct, reference)
+
+    with patch.object(
+        h3_klvae, "h3_vae_assemble_tiles", wraps=h3_klvae.h3_vae_assemble_tiles
+    ) as fused:
+        assembled = vae._assemble_tiles(
+            rows_half, y_overlap, x_overlap, out_dtype=torch.float32
+        )
+    assert fused.call_count == 1 and not gate.disabled
+    assert fused.call_args.kwargs["tile_order"] == order
+    assert fused.call_args.args[0].untyped_storage().data_ptr() == (
+        gathered.untyped_storage().data_ptr()
+    )
+    assert torch.equal(assembled, reference)
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("capacity", [2, 4, 8])
 def test_minimax_h3_batching_is_close_but_not_bit_identical(capacity):
     """Tile/window batching vs one-at-a-time forwards on the tiny VAE under fp16

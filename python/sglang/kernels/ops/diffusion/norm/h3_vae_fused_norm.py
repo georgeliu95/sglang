@@ -51,6 +51,7 @@ def _rmsnorm_kernel(
 def _scale_add_rmsnorm_kernel(
     res_in_ptr,
     update_ptr,
+    bias_ptr,
     res_out_ptr,
     out_ptr,
     scale_ptr,
@@ -61,6 +62,8 @@ def _scale_add_rmsnorm_kernel(
     BLOCK: tl.constexpr,
     OPAQUE_MUL: tl.constexpr,
     OUT_KIND: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    UPDATE_KIND: tl.constexpr,
 ):
     row = tl.program_id(0)
     if row >= rows:
@@ -69,6 +72,13 @@ def _scale_add_rmsnorm_kernel(
     mask = cols < D
     residual = tl.load(res_in_ptr + row * D + cols, mask=mask, other=0.0).to(tl.float32)
     update = tl.load(update_ptr + row * D + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        update = update + bias
+        if UPDATE_KIND == 1:
+            update = update.to(tl.float16).to(tl.float32)
+        elif UPDATE_KIND == 2:
+            update = update.to(tl.bfloat16).to(tl.float32)
     scale = tl.load(scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     # Same rounding as the eager FP32 residual add: a rounded multiply, not an
     # FMA. ROCm has no PTX mul.rn; there the launch disables FP fusion instead.
@@ -148,8 +158,9 @@ def h3_vae_scale_add_rmsnorm(
     weight: torch.Tensor,
     eps: float,
     out_dtype: torch.dtype = torch.float32,
+    bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``residual + update * scale`` in FP32, then RMSNorm of that sum, stored as ``out_dtype``.
+    """``residual + (update + bias) * scale`` in FP32, then RMSNorm, stored as ``out_dtype``.
 
     The residual is updated in place when it is already a contiguous FP32
     tensor. Otherwise a new FP32 residual is returned, matching the dtype the
@@ -169,6 +180,12 @@ def h3_vae_scale_add_rmsnorm(
         or update.device != residual.device
     ):
         raise ValueError("H3 VAE scale-add tensors must share a device")
+    if bias is not None and (
+        bias.shape != (dim,)
+        or bias.device != residual.device
+        or bias.dtype != update.dtype
+    ):
+        raise ValueError("H3 VAE scale-add bias must match update width, device, dtype")
     inplace = (
         residual.dtype == torch.float32
         and flat.data_ptr() == residual.data_ptr()
@@ -181,12 +198,15 @@ def h3_vae_scale_add_rmsnorm(
     )
     normed = torch.empty(flat.shape, device=residual.device, dtype=out_dtype)
     block, num_warps = _launch_config(dim)
+    scale_contig = scale.contiguous()
+    bias_contig = bias.contiguous() if bias is not None else scale_contig
     _scale_add_rmsnorm_kernel[(rows,)](
         flat,
         update_flat,
+        bias_contig,
         res_out,
         normed,
-        scale.contiguous(),
+        scale_contig,
         weight.contiguous(),
         rows,
         float(eps),
@@ -194,6 +214,8 @@ def h3_vae_scale_add_rmsnorm(
         BLOCK=block,
         OPAQUE_MUL=torch.version.hip is None,
         OUT_KIND=_out_kind(out_dtype),
+        HAS_BIAS=bias is not None,
+        UPDATE_KIND=_out_kind(update.dtype),
         num_warps=num_warps,
         **({"enable_fp_fusion": False} if torch.version.hip else {}),
     )

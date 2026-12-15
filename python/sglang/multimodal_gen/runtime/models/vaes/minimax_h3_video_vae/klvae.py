@@ -166,6 +166,38 @@ class ClsTokenAggregator:
             self.cls_tokens.append(self.vae.encoder.loss_info["cls_token"].clone())
 
 
+def _shared_tile_buffer(
+    flat: list[torch.Tensor],
+) -> tuple[torch.Tensor, tuple[int, ...] | None] | None:
+    """Zero-copy ``(tiles_buf, tile_order)`` when every tile is already a
+    contiguous slot in one shared buffer (e.g. ``spark_all_gather``)."""
+    first = flat[0]
+    tile_stride = first.numel()
+    if tile_stride > 0 and all(t.is_contiguous() for t in flat):
+        base_storage = first.untyped_storage()
+        base_ptr = base_storage.data_ptr()
+        if all(t.untyped_storage().data_ptr() == base_ptr for t in flat):
+            offsets = [t.storage_offset() for t in flat]
+            min_off = min(offsets)
+            max_off = max(offsets)
+            elem_count = base_storage.nbytes() // first.element_size()
+            if max_off + tile_stride <= elem_count and all(
+                (off - min_off) % tile_stride == 0 for off in offsets
+            ):
+                order = tuple((off - min_off) // tile_stride for off in offsets)
+                num_slots = (max_off - min_off) // tile_stride + 1
+                buf = torch.empty(0, dtype=first.dtype, device=first.device).set_(
+                    base_storage,
+                    min_off,
+                    (num_slots, *first.shape),
+                    (tile_stride, *first.stride()),
+                )
+                if num_slots == len(flat) and order == tuple(range(len(flat))):
+                    return buf, None
+                return buf, order
+    return None
+
+
 class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
     r"""
     Abstract shared base for the MiniMax H3 visual VAE.
@@ -352,32 +384,65 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             return self.decoder_tile_batch, self.window_batch
         return 1, 1
 
-    def _assemble_tiles(self, rows, y_overlap, x_overlap):
-        # the kernel is measured on gfx950 only; CUDA keeps the eager chain
-        if not current_platform.is_rocm():
-            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
+    def _assemble_tiles(self, rows, y_overlap, x_overlap, *, out_dtype=None):
         first = rows[0][0]
+        target_dtype = first.dtype if out_dtype is None else out_dtype
+        if not (current_platform.is_cuda() or current_platform.is_rocm()):
+            return self._assemble_tiles_eager_typed(
+                rows, y_overlap, x_overlap, target_dtype
+            )
+        flat = [tile for row in rows for tile in row]
+        if not (
+            first.is_cuda
+            and target_dtype == torch.float32
+            and first.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            and not torch.is_grad_enabled()
+            and all(
+                tile.shape == first.shape
+                and tile.dtype == first.dtype
+                and tile.device == first.device
+                for tile in flat
+            )
+        ):
+            return self._assemble_tiles_eager_typed(
+                rows, y_overlap, x_overlap, target_dtype
+            )
+        shared = _shared_tile_buffer(flat)
+        tile_order = None if shared is None else shared[1]
         sig = (
             tuple(first.shape),
+            first.dtype,
+            target_dtype,
             len(rows),
             len(rows[0]),
             tuple(y_overlap),
             tuple(x_overlap),
+            tile_order,
         )
-        if not (
-            _output_kernel_candidate(first, _TILE_ASSEMBLE_FUSION, sig)
-            and all(tile.shape == first.shape for row in rows for tile in row)
-        ):
-            return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
-        tiles = torch.stack([tile for row in rows for tile in row])
+        if not _TILE_ASSEMBLE_FUSION.can_attempt(sig):
+            return self._assemble_tiles_eager_typed(
+                rows, y_overlap, x_overlap, target_dtype
+            )
         return _TILE_ASSEMBLE_FUSION.run(
             lambda: h3_vae_assemble_tiles(
-                tiles, len(rows), len(rows[0]), sig[3], sig[4]
+                shared[0] if shared is not None else torch.stack(flat),
+                len(rows),
+                len(rows[0]),
+                sig[5],
+                sig[6],
+                tile_order=tile_order,
             ),
-            lambda: self._assemble_tiles_eager(rows, y_overlap, x_overlap),
+            lambda: self._assemble_tiles_eager_typed(
+                rows, y_overlap, x_overlap, target_dtype
+            ),
             sig=sig,
             logger=logger,
         )
+
+    def _assemble_tiles_eager_typed(self, rows, y_overlap, x_overlap, target_dtype):
+        if target_dtype != rows[0][0].dtype:
+            rows = [[tile.to(target_dtype) for tile in row] for row in rows]
+        return self._assemble_tiles_eager(rows, y_overlap, x_overlap)
 
     def _assemble_tiles_eager(self, rows, y_overlap, x_overlap):
         output_height = sum(
@@ -691,11 +756,17 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
             rows = [[None for _ in range(j_max)] for _ in range(i_max)]
             for idx, decoded in enumerate(all_decoded):
                 i, j = idx // j_max, idx % j_max
-                tile = decoded.to(z.device)
-                rows[i][j] = tile.float() if fp16_tiles else tile
+                rows[i][j] = decoded.to(z.device)
             del decoded_tasks, all_decoded
 
-            outputs.append(self._assemble_tiles(rows, y_overlap, x_overlap))
+            outputs.append(
+                self._assemble_tiles(
+                    rows,
+                    y_overlap,
+                    x_overlap,
+                    out_dtype=torch.float32 if fp16_tiles else None,
+                )
+            )
         return outputs
 
     def enable_tiling(self) -> None:

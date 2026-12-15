@@ -21,6 +21,7 @@ def _fused_scaled_residual_add_exact_kernel(
     output_ptr,
     residual_ptr,
     x_ptr,
+    bias_ptr,
     scale_ptr,
     # runtime, not constexpr: it follows the input shape (the H3 VAE decoder's
     # tile batch), and each new value compiled a variant on the request path.
@@ -29,11 +30,21 @@ def _fused_scaled_residual_add_exact_kernel(
     width: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     OPAQUE_MUL: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    X_KIND: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < numel
+    col = offsets % width
     x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
-    scale = tl.load(scale_ptr + offsets % width, mask=mask)
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + col, mask=mask).to(tl.float32)
+        x = x + bias
+        if X_KIND == 1:
+            x = x.to(tl.float16).to(tl.float32)
+        elif X_KIND == 2:
+            x = x.to(tl.bfloat16).to(tl.float32)
+    scale = tl.load(scale_ptr + col, mask=mask)
     residual = tl.load(residual_ptr + offsets, mask=mask)
     # The PTX multiply (CUDA) or a launch without FP fusion (HIP, which has no
     # mul.rn) keeps Triton from contracting this into an FMA.
@@ -48,8 +59,9 @@ def try_fused_scaled_residual_add_exact(
     residual: torch.Tensor,
     x: torch.Tensor,
     scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Fuse ``residual + x * scale`` without changing eager FP32 rounding."""
+    """Fuse ``residual + (x + bias) * scale`` without changing eager rounding."""
     if (
         not (is_cuda() or is_hip())
         or torch.is_grad_enabled()
@@ -68,18 +80,29 @@ def try_fused_scaled_residual_add_exact(
         or x.numel() == 0
     ):
         return None
+    if bias is not None and (
+        bias.device != residual.device
+        or bias.dtype != x.dtype
+        or bias.shape != (x.shape[-1],)
+        or not bias.is_contiguous()
+    ):
+        return None
 
     output = torch.empty_like(residual)
     block_size = 1024
+    x_kind = 1 if x.dtype == torch.float16 else 2
     _fused_scaled_residual_add_exact_kernel[(triton.cdiv(x.numel(), block_size),)](
         output,
         residual,
         x,
+        bias if bias is not None else x,
         scale,
         numel=x.numel(),
         width=x.shape[-1],
         BLOCK_SIZE=block_size,
         OPAQUE_MUL=is_cuda(),
+        HAS_BIAS=bias is not None,
+        X_KIND=x_kind,
         **({"enable_fp_fusion": False} if is_hip() else {}),
     )
     return output

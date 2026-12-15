@@ -27,9 +27,13 @@ def _vit_norm_input(module, hidden_states):
     return hidden_states.to(getattr(module.weight, "dtype", hidden_states.dtype))
 
 
-def _scaled_residual_add(residual, x, scale):
-    fused = try_fused_scaled_residual_add_exact(residual, x, scale)
-    return residual + x * scale if fused is None else fused
+def _scaled_residual_add(residual, x, scale, bias=None):
+    fused = try_fused_scaled_residual_add_exact(residual, x, scale, bias=bias)
+    if fused is not None:
+        return fused
+    if bias is not None:
+        x = x + bias
+    return residual + x * scale
 
 
 @functools.lru_cache(maxsize=1)
@@ -37,25 +41,34 @@ def _is_sm120() -> bool:
     return bool(current_platform.is_sm120())
 
 
-def _unfused_bias_linear(
+def _unfused_bias_linear_split(
     linear: nn.Linear, hidden_states: torch.Tensor
-) -> torch.Tensor:
-    """``linear`` as a plain matmul plus a separate bias add on SM12.x.
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run ``linear`` without its bias add on SM12.x so the next fused kernel
+    can fold the bias in registers, avoiding a standalone bias kernel.
 
     For the decoder's w2 shape ([~1800, 8192] x [8192, 2048], fp16/bf16) the
     fused ``addmm`` epilogue makes cuBLAS on a GB10 pick a 16x16 wmma kernel
     that runs at 14 TFLOPS; the same product without the fused bias runs at
-    76-91 TFLOPS (measured: 4.0 ms -> 0.8 ms per call, 3780 calls per decode).
+    76-91 TFLOPS.
     """
     if (
         linear.bias is None
         or not hidden_states.is_cuda
         or hidden_states.dtype != linear.weight.dtype
+        or linear.bias.dtype != linear.weight.dtype
         or not _is_sm120()
     ):
-        return linear(hidden_states)
-    out = torch.matmul(hidden_states, linear.weight.t())
-    out += linear.bias
+        return linear(hidden_states), None
+    return torch.matmul(hidden_states, linear.weight.t()), linear.bias
+
+
+def _unfused_bias_linear(
+    linear: nn.Linear, hidden_states: torch.Tensor
+) -> torch.Tensor:
+    out, bias = _unfused_bias_linear_split(linear, hidden_states)
+    if bias is not None:
+        out += bias
     return out
 
 
@@ -98,7 +111,9 @@ class FeedForward(nn.Module):
 
         self.w2 = nn.Linear(inner_dim, dim_out, bias=bias)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden_states: torch.Tensor, *, defer_bias: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         hidden_states = self.w1(hidden_states)
 
         if self.use_gated:
@@ -118,6 +133,8 @@ class FeedForward(nn.Module):
         else:
             hidden_states = self.act_fn(hidden_states)
 
+        if defer_bias:
+            return _unfused_bias_linear_split(self.w2, hidden_states)
         hidden_states = _unfused_bias_linear(self.w2, hidden_states)
         return hidden_states
 
@@ -238,14 +255,18 @@ class TransformerBlock(nn.Module):
         fused_norm: bool = False,
         pending: torch.Tensor | None = None,
         pending_scale: torch.Tensor | None = None,
+        pending_bias: torch.Tensor | None = None,
         out_dtype: torch.dtype | None = None,
     ):
         if fused_norm:
             # out_dtype: dtype the normed rows are stored in (None = FP32 after
-            # a residual add, the input dtype otherwise)
+            # a residual add, the input dtype otherwise). Block 0's standalone
+            # h3_vae_rmsnorm keeps FP32 output on CUDA so ptxas reduction order
+            # stays bitwise identical to the reference path.
             if pending is None:
+                first_out_dtype = out_dtype if current_platform.is_rocm() else None
                 normed = diffusion_ops.h3_vae_rmsnorm(
-                    hidden_states, self.norm1.weight, self.norm1.eps, out_dtype
+                    hidden_states, self.norm1.weight, self.norm1.eps, first_out_dtype
                 )
             else:
                 hidden_states, normed = diffusion_ops.h3_vae_scale_add_rmsnorm(
@@ -255,6 +276,7 @@ class TransformerBlock(nn.Module):
                     self.norm1.weight,
                     self.norm1.eps,
                     out_dtype=out_dtype or torch.float32,
+                    bias=pending_bias,
                 )
             attn_output = self.attn(normed, rotary_pos_emb)
             hidden_states, normed = diffusion_ops.h3_vae_scale_add_rmsnorm(
@@ -265,11 +287,13 @@ class TransformerBlock(nn.Module):
                 self.norm2.eps,
                 out_dtype=out_dtype or torch.float32,
             )
-            pending = self.ff(normed)
-            # the next block consumes this scale after offload post-hooks release
-            # this block's storage, so keep an independent copy across that boundary
+            pending, next_bias = self.ff(normed, defer_bias=True)
+            # the next block consumes scale/bias after offload post-hooks release
+            # this block's storage, so keep independent copies across that boundary
             scale = self.scale2.clone() if self._forward_hooks else self.scale2
-            return hidden_states, pending, scale
+            if next_bias is not None and self._forward_hooks:
+                next_bias = next_bias.clone()
+            return hidden_states, pending, scale, next_bias
 
         norm_hidden_states = self.norm1(_vit_norm_input(self.norm1, hidden_states)).to(
             hidden_states.dtype

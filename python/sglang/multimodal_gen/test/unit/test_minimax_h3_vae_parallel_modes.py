@@ -584,19 +584,102 @@ def test_fused_residual_adds_match_the_eager_fp32_add(dtype):
     reference = nn.functional.rms_norm(expected, (2048,), weight, 1e-5)
     torch.testing.assert_close(normed, reference, rtol=1e-5, atol=1e-5)
 
-    # stored in the autocast dtype, the rows round exactly as the linear's input
-    # cast; only ROCm stores it (vae_vit.py), and only there is it bit-equal
-    if not current_platform.is_rocm():
-        return
+    # Stored in the autocast dtype, h3_vae_scale_add_rmsnorm rounds bitwise as
+    # the FP32 output cast to dtype on both CUDA and ROCm.
     with torch.no_grad():
         _, normed_half = h3_vae_scale_add_rmsnorm(
             residual.clone(), update, scale, weight, 1e-5, out_dtype=dtype
         )
+    assert torch.equal(normed_half, normed.to(dtype))
+
+    # Deferred linear bias folds into both kernels with the same half rounding
+    # as ``update + bias`` followed by the unbiased residual add.
+    bias = torch.randn(2048, device="cuda", dtype=dtype)
+    update_with_bias = update + bias
+    expected_biased = residual + update_with_bias * scale
+    with torch.no_grad():
+        fused_tail = try_fused_scaled_residual_add_exact(
+            residual, update, scale, bias=bias
+        )
+        added_biased, normed_biased = h3_vae_scale_add_rmsnorm(
+            residual.clone(),
+            update,
+            scale,
+            weight,
+            1e-5,
+            out_dtype=dtype,
+            bias=bias,
+        )
+        _, ref_normed_biased = h3_vae_scale_add_rmsnorm(
+            residual.clone(),
+            update_with_bias,
+            scale,
+            weight,
+            1e-5,
+            out_dtype=torch.float32,
+        )
+    assert torch.equal(fused_tail, expected_biased)
+    assert torch.equal(added_biased, expected_biased)
+    assert torch.equal(normed_biased, ref_normed_biased.to(dtype))
+
+    if not current_platform.is_rocm():
+        return
+    with torch.no_grad():
         first = h3_vae_rmsnorm(residual, weight, 1e-5)
         first_half = h3_vae_rmsnorm(residual, weight, 1e-5, out_dtype=dtype)
-    assert torch.equal(normed_half, normed.to(dtype))
     assert first.dtype == torch.float32
     assert torch.equal(first_half, first.to(dtype))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_fused_decoder_deferred_w2_bias_matches_standalone_bias_add():
+    """Deferring w2.bias into the next fused residual+RMSNorm and emitting
+    autocast-dtype normed rows matches separate bias add + FP32 norm cast bit
+    for bit."""
+    decoder = _h3_shaped_decoder()
+    latent = torch.randn(2, 4, 1, 2, 2, device="cuda", dtype=torch.float16)
+    gate = VaeFastPathGate()
+    gate.enabled = True
+    decoder._sgl_gate = gate
+
+    vae_dir = "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae"
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
+        base_module as vae_base_module,
+    )
+
+    orig_split = vae_base_module._unfused_bias_linear_split
+
+    def _eager_bias_split(linear, x):
+        out, bias = orig_split(linear, x)
+        if bias is not None:
+            out += bias
+        return out, None
+
+    with (
+        torch.no_grad(),
+        torch.autocast("cuda", dtype=torch.float16),
+        set_forward_context(current_timestep=0, attn_metadata=None),
+        mock.patch(f"{vae_dir}.base_module._is_sm120", return_value=True),
+    ):
+        fused = decoder(latent)
+        with (
+            mock.patch(
+                f"{vae_dir}.base_module._unfused_bias_linear_split",
+                side_effect=_eager_bias_split,
+            ),
+            mock.patch(
+                f"{vae_dir}.vae_vit.current_platform.is_cuda", return_value=False
+            ),
+            mock.patch(
+                f"{vae_dir}.vae_vit.current_platform.is_rocm", return_value=False
+            ),
+            mock.patch(
+                f"{vae_dir}.vae_vit._fused_blocks_available", return_value=True
+            ),
+        ):
+            reference = decoder(latent)
+
+    assert torch.equal(fused, reference)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm aten replica")

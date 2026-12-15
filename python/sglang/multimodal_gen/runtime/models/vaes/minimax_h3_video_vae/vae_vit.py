@@ -12,7 +12,12 @@ from diffusers.utils import logging
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
-from .base_module import RotaryEmbeddingND, TransformerBlock, _scaled_residual_add
+from .base_module import (
+    FeedForward,
+    RotaryEmbeddingND,
+    TransformerBlock,
+    _scaled_residual_add,
+)
 from .vit_utils import create_token_ids, prepare_rotary_pos_emb
 
 logger = logging.get_logger(__name__)
@@ -46,7 +51,11 @@ def _fused_blocks_available(blocks, hidden_states) -> bool:
         return False
     dim = hidden_states.shape[-1]
     for block in blocks:
-        if type(block) is not TransformerBlock or not block.use_scale:
+        if (
+            type(block) is not TransformerBlock
+            or type(block.ff) is not FeedForward
+            or not block.use_scale
+        ):
             return False
         norm1, norm2 = block.norm1, block.norm2
         if not isinstance(norm1, nn.RMSNorm) or not isinstance(norm2, nn.RMSNorm):
@@ -75,10 +84,9 @@ def _run_fused_transformer_blocks(blocks, hidden_states, rotary_pos_emb):
         )
     # attn.to_qkv and ff.w1 take the normed rows straight into an autocast
     # linear; storing them in its dtype skips a cast kernel (same rounding).
-    # Measured on ROCm only.
     linear_dtype = None
     if (
-        current_platform.is_rocm()
+        (current_platform.is_cuda() or current_platform.is_rocm())
         and hidden_states.is_cuda
         and torch.is_autocast_enabled("cuda")
     ):
@@ -87,16 +95,20 @@ def _run_fused_transformer_blocks(blocks, hidden_states, rotary_pos_emb):
             linear_dtype = None
     pending = None
     pending_scale = None
+    pending_bias = None
     for block in blocks:
-        hidden_states, pending, pending_scale = block(
+        hidden_states, pending, pending_scale, pending_bias = block(
             hidden_states,
             rotary_pos_emb,
             fused_norm=True,
             pending=pending,
             pending_scale=pending_scale,
+            pending_bias=pending_bias,
             out_dtype=linear_dtype,
         )
-    return _scaled_residual_add(hidden_states, pending, pending_scale)
+    return _scaled_residual_add(
+        hidden_states, pending, pending_scale, bias=pending_bias
+    )
 
 
 def _expand_rotary_batch(rotary_pos_emb, batch: int):
