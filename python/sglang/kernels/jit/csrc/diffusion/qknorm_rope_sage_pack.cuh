@@ -244,7 +244,7 @@ struct KVStatsChunkParams {
   float eps;
 };
 
-template <typename IdType, bool kUsePDL>
+template <typename IdType, bool kComputeV, bool kUsePDL>
 __global__ void k_norm_rope_sum_v_amax_chunk_kernel(
     const KVStatsChunkParams __grid_constant__ p) {
   using namespace device;
@@ -270,9 +270,11 @@ __global__ void k_norm_rope_sum_v_amax_chunk_kernel(
   const uint32_t d_base = row_lane * kElems;
   float lane_ksum = 0.0f;
   float v_amax[kElems];
+  if constexpr (kComputeV) {
 #pragma unroll
-  for (uint32_t e = 0; e < kElems; ++e) {
-    v_amax[e] = 0.0f;
+    for (uint32_t e = 0; e < kElems; ++e) {
+      v_amax[e] = 0.0f;
+    }
   }
 
   // 4 KiB BF16 staging replays KSumVAmaxPartialKernel's exact 2-lane even/odd FP32 sum order.
@@ -302,12 +304,14 @@ __global__ void k_norm_rope_sum_v_amax_chunk_kernel(
     if (live) {
       store_as<StorageBF16>(k_row, kvec, row_lane);
       store_as<StorageBF16>(&smem.k_bf16[hw][0], kvec, row_lane);
-      const StorageBF16 vvec = load_as<StorageBF16>(v_row, row_lane);
+      if constexpr (kComputeV) {
+        const StorageBF16 vvec = load_as<StorageBF16>(v_row, row_lane);
 #pragma unroll
-      for (uint32_t j = 0; j < kElems / 2; ++j) {
-        const auto vf = cast<fp32x2_t>(vvec[j]);
-        v_amax[2 * j] = fmaxf(v_amax[2 * j], fabsf(vf.x));
-        v_amax[2 * j + 1] = fmaxf(v_amax[2 * j + 1], fabsf(vf.y));
+        for (uint32_t j = 0; j < kElems / 2; ++j) {
+          const auto vf = cast<fp32x2_t>(vvec[j]);
+          v_amax[2 * j] = fmaxf(v_amax[2 * j], fabsf(vf.x));
+          v_amax[2 * j + 1] = fmaxf(v_amax[2 * j + 1], fabsf(vf.y));
+        }
       }
     } else {
       store_as<StorageBF16>(&smem.k_bf16[hw][0], zvec, row_lane);
@@ -331,21 +335,23 @@ __global__ void k_norm_rope_sum_v_amax_chunk_kernel(
   if (token_lane == 0) {
     p.k_partial[partial_base + d_col] = smem.f32[0][d_col] + smem.f32[1][d_col];
   }
-  __syncthreads();
 
+  if constexpr (kComputeV) {
+    __syncthreads();
 #pragma unroll
-  for (uint32_t e = 0; e < kElems; ++e) {
-    smem.f32[hw][d_base + e] = v_amax[e];
-  }
-  __syncthreads();
-  if (threadIdx.x < kHeadDim) {
-    const uint32_t d = threadIdx.x;
-    float m = 0.0f;
-#pragma unroll
-    for (uint32_t w = 0; w < kHalfWarps; ++w) {
-      m = fmaxf(m, smem.f32[w][d]);
+    for (uint32_t e = 0; e < kElems; ++e) {
+      smem.f32[hw][d_base + e] = v_amax[e];
     }
-    p.v_partial[partial_base + d] = m;
+    __syncthreads();
+    if (threadIdx.x < kHeadDim) {
+      const uint32_t d = threadIdx.x;
+      float m = 0.0f;
+#pragma unroll
+      for (uint32_t w = 0; w < kHalfWarps; ++w) {
+        m = fmaxf(m, smem.f32[w][d]);
+      }
+      p.v_partial[partial_base + d] = m;
+    }
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -364,12 +370,13 @@ struct KVCombineBoundaryParams {
   int64_t k_stride_h_bytes;
   uint32_t num_heads;
   uint32_t num_chunks;
+  uint32_t v_num_partials;
   uint32_t global_offset;
   uint32_t shard;
   uint32_t used;
 };
 
-template <bool kUsePDL>
+template <bool kExtVPartials, bool kUsePDL>
 __global__ void kv_combine_and_boundary_kernel(const KVCombineBoundaryParams __grid_constant__ p) {
   using namespace device;
   const uint32_t h = blockIdx.x;
@@ -377,14 +384,24 @@ __global__ void kv_combine_and_boundary_kernel(const KVCombineBoundaryParams __g
 
   PDLWaitPrimary<kUsePDL>();
 
+  const uint64_t stat_numel = static_cast<uint64_t>(p.num_heads) * kHeadDim;
   const uint64_t pbase = static_cast<uint64_t>(h) * p.num_chunks;
   float ks = 0.0f;
   float vm = 0.0f;
-  for (uint32_t c = 0; c < p.num_chunks; ++c) {
-    ks += p.k_partial[(pbase + c) * kHeadDim + d];
-    vm = fmaxf(vm, p.v_partial[(pbase + c) * kHeadDim + d]);
+  if constexpr (kExtVPartials) {
+    for (uint32_t c = 0; c < p.num_chunks; ++c) {
+      ks += p.k_partial[(pbase + c) * kHeadDim + d];
+    }
+    const uint64_t col = static_cast<uint64_t>(h) * kHeadDim + d;
+    for (uint32_t r = 0; r < p.v_num_partials; ++r) {
+      vm = fmaxf(vm, p.v_partial[static_cast<uint64_t>(r) * stat_numel + col]);
+    }
+  } else {
+    for (uint32_t c = 0; c < p.num_chunks; ++c) {
+      ks += p.k_partial[(pbase + c) * kHeadDim + d];
+      vm = fmaxf(vm, p.v_partial[(pbase + c) * kHeadDim + d]);
+    }
   }
-  const uint64_t stat_numel = static_cast<uint64_t>(p.num_heads) * kHeadDim;
   p.send_stats[h * kHeadDim + d] = ks;
   p.send_stats[stat_numel + h * kHeadDim + d] = vm;
 
@@ -1228,10 +1245,10 @@ struct QKNormRopeSagePackOps {
     const auto dev = device.unwrap();
     if (is_i32) {
       LaunchKernel(dim3(num_chunks, num_heads), 256, dev)
-          .enable_pdl(kUsePDL)(k_norm_rope_sum_v_amax_chunk_kernel<int32_t, kUsePDL>, kv_params);
+          .enable_pdl(kUsePDL)(k_norm_rope_sum_v_amax_chunk_kernel<int32_t, true, kUsePDL>, kv_params);
     } else {
       LaunchKernel(dim3(num_chunks, num_heads), 256, dev)
-          .enable_pdl(kUsePDL)(k_norm_rope_sum_v_amax_chunk_kernel<int64_t, kUsePDL>, kv_params);
+          .enable_pdl(kUsePDL)(k_norm_rope_sum_v_amax_chunk_kernel<int64_t, true, kUsePDL>, kv_params);
     }
 
     const KVCombineBoundaryParams comb_params{
@@ -1243,12 +1260,164 @@ struct QKNormRopeSagePackOps {
         .k_stride_h_bytes = kv_params.k_stride_h_bytes,
         .num_heads = num_heads,
         .num_chunks = num_chunks,
+        .v_num_partials = num_chunks,
         .global_offset = global_offset,
         .shard = shard,
         .used = used_u,
     };
     LaunchKernel(dim3(num_heads), kHeadDim, dev)
-        .enable_pdl(kUsePDL)(kv_combine_and_boundary_kernel<kUsePDL>, comb_params);
+        .enable_pdl(kUsePDL)(kv_combine_and_boundary_kernel<false, kUsePDL>, comb_params);
+
+    const QNormRopePackParams q_params{
+        .q_ptr = q.data_ptr(),
+        .q_weight_ptr = q_weight.data_ptr(),
+        .cos_sin_cache_ptr = cos_sin_cache.data_ptr(),
+        .positions = positions.data_ptr(),
+        .send_band_ptrs = static_cast<const int64_t*>(send_band_ptrs.data_ptr()),
+        .send_stats = static_cast<float*>(send_stats.data_ptr()),
+        .q_stride_t_bytes = static_cast<int64_t>(Qt.unwrap() * sizeof(bf16_t)),
+        .q_stride_h_bytes = static_cast<int64_t>(Qh.unwrap() * sizeof(bf16_t)),
+        .chunk_bytes = chunk_bytes,
+        .q_scale_offset = q_scale_offset,
+        .shard = shard,
+        .local_used = local_used,
+        .global_offset = global_offset,
+        .num_heads = num_heads,
+        .local_heads = local_heads,
+        .q_first = q_first,
+        .q_touched = q_touched,
+        .eps = eps,
+    };
+    const uint32_t nb = (q_touched == 1u) ? 1u : 2u;
+    if (is_i32) {
+      LaunchKernel(dim3(nb, num_heads), kQGroup * kRowLanes, dev)
+          .enable_pdl(kUsePDL)(q_norm_rope_pack_kernel<int32_t, true, kUsePDL>, q_params);
+    } else {
+      LaunchKernel(dim3(nb, num_heads), kQGroup * kRowLanes, dev)
+          .enable_pdl(kUsePDL)(q_norm_rope_pack_kernel<int64_t, true, kUsePDL>, q_params);
+    }
+  }
+
+  static void kv_stats_from_v_partials_and_q_boundary(
+      const tvm::ffi::TensorView q,
+      const tvm::ffi::TensorView k,
+      const tvm::ffi::TensorView v,
+      const tvm::ffi::TensorView q_weight,
+      const tvm::ffi::TensorView k_weight,
+      const tvm::ffi::TensorView cos_sin_cache,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView send_band_ptrs,
+      const tvm::ffi::TensorView k_partial,
+      const tvm::ffi::TensorView v_ext_partials,
+      const tvm::ffi::TensorView send_stats,
+      int64_t rank,
+      int64_t world,
+      int64_t used,
+      float eps) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    auto id_type = SymbolicDType{};
+    auto T = SymbolicSize{"shard"};
+    auto H = SymbolicSize{"heads"};
+    auto D = SymbolicSize{"dim"};
+    D.set_value(kHeadDim);
+    auto Qt = SymbolicSize{"qt"};
+    auto Qh = SymbolicSize{"qh"};
+    auto Kt = SymbolicSize{"kt"};
+    auto Kh = SymbolicSize{"kh"};
+    auto Vt = SymbolicSize{"vt"};
+    auto Vh = SymbolicSize{"vh"};
+    auto VP = SymbolicSize{"v_partials"};
+    auto VHD = SymbolicSize{"v_hidden"};
+
+    TensorMatcher({T, H, D}).with_strides({Qt, Qh, 1}).with_dtype<bf16_t>().with_device(device).verify(q);
+    TensorMatcher({T, H, D}).with_strides({Kt, Kh, 1}).with_dtype<bf16_t>().with_device(device).verify(k);
+    TensorMatcher({T, H, D}).with_strides({Vt, Vh, 1}).with_dtype<bf16_t>().with_device(device).verify(v);
+    TensorMatcher({D}).with_dtype<bf16_t>().with_device(device).verify(q_weight).verify(k_weight);
+    TensorMatcher({-1, kRopeDim}).with_dtype<bf16_t>().with_device(device).verify(cos_sin_cache);
+    TensorMatcher({T}).with_dtype<int32_t, int64_t>(id_type).with_device(device).verify(positions);
+    TensorMatcher({VP, VHD}).with_dtype<float>().with_device(device).verify(v_ext_partials);
+
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t num_heads_i64 = H.unwrap();
+    const int64_t vp_i64 = VP.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(rank >= 0 && rank < world, "rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0xffffffffll, "shard out of range");
+    RuntimeCheck(num_heads_i64 > 0 && num_heads_i64 <= 0xffffffffll && num_heads_i64 % world == 0, "heads must be positive and divisible by world");
+    RuntimeCheck(vp_i64 > 0 && vp_i64 <= 0xffffffffll, "v_ext_partials rows out of range");
+    RuntimeCheck(VHD.unwrap() == num_heads_i64 * static_cast<int64_t>(kHeadDim), "v_ext_partials width mismatch");
+    const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
+    const uint32_t world_u = static_cast<uint32_t>(world);
+    const uint32_t rank_u = static_cast<uint32_t>(rank);
+    const uint32_t used_u = static_cast<uint32_t>(used);
+    const uint32_t local_heads = num_heads / world_u;
+    const uint32_t num_chunks = div_ceil(shard, kChunkTokens);
+    auto KP_C = SymbolicSize{"num_chunks"};
+    KP_C.set_value(num_chunks);
+    auto LH = SymbolicSize{"local_heads"};
+    LH.set_value(local_heads);
+    auto SS = SymbolicSize{"send_stats_len"};
+    SS.set_value(static_cast<int64_t>(num_heads) * (6 * kHeadDim + 2));
+    TensorMatcher({H, KP_C, D}).with_dtype<float>().with_device(device).verify(k_partial);
+    TensorMatcher({LH}).with_dtype<int64_t>().with_device(device).verify(send_band_ptrs);
+    TensorMatcher({SS}).with_dtype<float>().with_device(device).verify(send_stats);
+    const uint32_t global_offset = rank_u * shard;
+    const uint32_t local_used = (used_u > global_offset) ? min(shard, used_u - global_offset) : 0u;
+    const uint32_t q_first = global_offset / kQGroup;
+    const uint32_t q_last = (global_offset + shard - 1u) / kQGroup;
+    const uint32_t q_touched = q_last - q_first + 1u;
+
+    uint64_t main_bytes, q_scale_offset, k_scale_offset, chunk_bytes;
+    chunk_layout(shard, main_bytes, q_scale_offset, k_scale_offset, chunk_bytes);
+
+    const KVStatsChunkParams kv_params{
+        .k_ptr = k.data_ptr(),
+        .v_ptr = v.data_ptr(),
+        .k_weight_ptr = k_weight.data_ptr(),
+        .cos_sin_cache_ptr = cos_sin_cache.data_ptr(),
+        .positions = positions.data_ptr(),
+        .k_partial = static_cast<float*>(k_partial.data_ptr()),
+        .v_partial = nullptr,
+        .k_stride_t_bytes = static_cast<int64_t>(Kt.unwrap() * sizeof(bf16_t)),
+        .k_stride_h_bytes = static_cast<int64_t>(Kh.unwrap() * sizeof(bf16_t)),
+        .v_stride_t_bytes = static_cast<int64_t>(Vt.unwrap() * sizeof(bf16_t)),
+        .v_stride_h_bytes = static_cast<int64_t>(Vh.unwrap() * sizeof(bf16_t)),
+        .shard = shard,
+        .local_used = local_used,
+        .num_heads = num_heads,
+        .num_chunks = num_chunks,
+        .eps = eps,
+    };
+
+    const bool is_i32 = id_type.is_type<int32_t>();
+    const auto dev = device.unwrap();
+    if (is_i32) {
+      LaunchKernel(dim3(num_chunks, num_heads), 256, dev)
+          .enable_pdl(kUsePDL)(k_norm_rope_sum_v_amax_chunk_kernel<int32_t, false, kUsePDL>, kv_params);
+    } else {
+      LaunchKernel(dim3(num_chunks, num_heads), 256, dev)
+          .enable_pdl(kUsePDL)(k_norm_rope_sum_v_amax_chunk_kernel<int64_t, false, kUsePDL>, kv_params);
+    }
+
+    const KVCombineBoundaryParams comb_params{
+        .k_partial = static_cast<const float*>(k_partial.data_ptr()),
+        .v_partial = static_cast<const float*>(v_ext_partials.data_ptr()),
+        .k_ptr = k.data_ptr(),
+        .send_stats = static_cast<float*>(send_stats.data_ptr()),
+        .k_stride_t_bytes = kv_params.k_stride_t_bytes,
+        .k_stride_h_bytes = kv_params.k_stride_h_bytes,
+        .num_heads = num_heads,
+        .num_chunks = num_chunks,
+        .v_num_partials = static_cast<uint32_t>(vp_i64),
+        .global_offset = global_offset,
+        .shard = shard,
+        .used = used_u,
+    };
+    LaunchKernel(dim3(num_heads), kHeadDim, dev)
+        .enable_pdl(kUsePDL)(kv_combine_and_boundary_kernel<true, kUsePDL>, comb_params);
 
     const QNormRopePackParams q_params{
         .q_ptr = q.data_ptr(),

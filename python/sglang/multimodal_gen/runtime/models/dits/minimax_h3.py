@@ -603,6 +603,42 @@ def _fc1_swiglu_token_fp8(
     return quantize_rows_by_partials_fp8(products, partials)
 
 
+def _qkv_v_amax_token_fp8(
+    qkv_proj: nn.Module,
+    x: tuple[torch.Tensor, torch.Tensor],
+    *,
+    v_col_start: int,
+    valid_m: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """qkv_proj CuTe FP8 GEMM also emitting FP32 per-column V abs-max partials."""
+    from sglang.kernels.ops.gemm import gb10_cute_fp8 as g
+
+    if (
+        getattr(qkv_proj, "bias", None) is not None
+        or _accepts_mxfp8_input(qkv_proj)
+        or not _accepts_token_fp8_input(qkv_proj)
+    ):
+        return None
+    values, scales = x
+    weight, weight_scale = qkv_proj.weight, qkv_proj.weight_scale
+    if (
+        not values.is_cuda
+        or torch.cuda.get_device_capability(values.device) != (12, 1)
+        or not g.eligible(values, weight, scales, weight_scale, torch.bfloat16)
+    ):
+        return None
+    if not 0 < v_col_start < weight.shape[1]:
+        return None
+    return g.fp8_cute_mm_v_amax(
+        values,
+        weight,
+        scales,
+        weight_scale,
+        v_amax_start=v_col_start,
+        valid_m=valid_m,
+    )
+
+
 def _tensor_version(x: torch.Tensor) -> int | None:
     if x.is_inference():
         return None
@@ -1353,6 +1389,7 @@ def _minimax_h3_qknorm_rope_prepared_sage_attention(
     max_seqlen: int,
     subblock_sparse_query_block_mask: torch.Tensor | None,
     return_token_fp8: bool = False,
+    v_partials: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse QK-RMSNorm + RoPE into the GB10 prepared-Sage head-group RDMA pipeline.
 
@@ -1412,6 +1449,7 @@ def _minimax_h3_qknorm_rope_prepared_sage_attention(
             cos_sin_cache=cos_sin_cache,
             positions=positions,
             eps=attention.q_norm.eps,
+            v_partials=v_partials,
         ),
         return_token_fp8=return_token_fp8,
     )
@@ -2044,7 +2082,42 @@ class MiniMaxH3Attention(nn.Module):
             )
 
         total = x.shape[0]
-        qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
+        v_partials: torch.Tensor | None = None
+        qkv: torch.Tensor | None = None
+        if (
+            x_prequant is not None
+            and ulysses_active
+            and not ring_active
+            and self.hybrid is None
+            and self.to_gate_compress is None
+            and self._use_fused_qknorm_rope
+            and rope_cache is not None
+            and cu_seqlens_host is not None
+            and len(cu_seqlens_host) >= 3
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            ulysses_ws, ulysses_rank = get_ulysses_ctx()
+            _minimax_h3_bind_attention_backend(self, x.dtype)
+            if (
+                self._attention_backend_enum
+                is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+                and self._attention_impl.schedule.quantize_before_a2a
+                and total * ulysses_ws == cu_seqlens_host[2]
+            ):
+                local_used = max(
+                    0, min(total, cu_seqlens_host[1] - ulysses_rank * total)
+                )
+                fused_qkv = _qkv_v_amax_token_fp8(
+                    self.qkv_proj,
+                    x_prequant,
+                    v_col_start=2 * self.local_inner_dim,
+                    valid_m=local_used,
+                )
+                if fused_qkv is not None:
+                    qkv, v_partials = fused_qkv
+        if qkv is None:
+            qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
         k = k.view(total, self.num_heads, self.head_dim)
@@ -2088,6 +2161,7 @@ class MiniMaxH3Attention(nn.Module):
                 and not _accepts_mxfp8_input(self.out_proj)
                 and _accepts_token_fp8_input(self.out_proj)
             ),
+            v_partials=v_partials,
         )
         if not project_out:
             return out
@@ -2109,6 +2183,7 @@ class MiniMaxH3Attention(nn.Module):
         ulysses_active: bool,
         ring_active: bool,
         return_token_fp8: bool = False,
+        v_partials: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim] or (fp8, scales)."""
         total = x.shape[0]
@@ -2134,6 +2209,7 @@ class MiniMaxH3Attention(nn.Module):
                         max_seqlen=max_seqlen,
                         subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
                         return_token_fp8=return_token_fp8,
+                        v_partials=v_partials,
                     )
                     if out is not None:
                         return (

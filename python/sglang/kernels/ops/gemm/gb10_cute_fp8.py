@@ -44,11 +44,13 @@ def _compile(
     raw,
     sa,
     sb,
+    valid_m,
     variant: _Variant,
     sm_count: int,
     stream,
     *,
     swiglu: bool = False,
+    v_amax_start: int = 0,
 ) -> object:
     import cutlass
     import cutlass.cute as cute
@@ -65,14 +67,16 @@ def _compile(
         swizzle_along_m=variant.along_m, prefetch_scales=False,
         stage_scales=variant.stage_scales,
         swiglu=swiglu,
+        v_amax_start=v_amax_start,
     )  # fmt: skip
-    return cute.compile(kernel, a, b, c, raw, sa, sb, sm_count, stream)
+    return cute.compile(kernel, a, b, c, raw, sa, sb, valid_m, sm_count, stream)
 
 
 def fp8_cute_mm(
     a: torch.Tensor, b: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor
 ) -> torch.Tensor:
     """BF16(scale_a * (FP32(a @ b) * scale_b)); a [M, K] row-major, b [K, N] col."""
+    import cutlass
     import cuda.bindings.driver as cuda
     from cutlass.cute.runtime import from_dlpack
 
@@ -87,16 +91,75 @@ def fp8_cute_mm(
     cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
     # The kernel ABI carries an unused raw-accumulator operand (write_raw=False).
     raw = from_dlpack(torch.empty((1, 1), device=a.device), assumed_align=4)
+    valid_m = cutlass.Int32(0)
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
     key = (m, n, k, a.device.index or 0, variant)
     compiled = _COMPILED.get(key)
     if compiled is None:
         sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count
         compiled = _COMPILED[key] = _compile(
-            cute_a, cute_b, cute_c, raw, cute_sa, cute_sb, variant, sm_count, stream
+            cute_a, cute_b, cute_c, raw, cute_sa, cute_sb, valid_m, variant, sm_count, stream
         )
-    compiled(cute_a, cute_b, cute_c, raw, cute_sa, cute_sb, stream)
+    compiled(cute_a, cute_b, cute_c, raw, cute_sa, cute_sb, valid_m, stream)
     return c
+
+
+def v_amax_partial_rows(m: int) -> int:
+    """Rows of fp8_cute_mm_v_amax's column abs-max partials: four M-warps per 256-row tile."""
+    return 4 * -(-m // 256)
+
+
+def fp8_cute_mm_v_amax(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    *,
+    v_amax_start: int,
+    valid_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """qkv_proj CuTe FP8 GEMM also emitting FP32 per-column abs-max partials over
+    rows [0, valid_m) and columns [v_amax_start, N) in shape [4 * ceil(M/256), N - v_amax_start]."""
+    import cutlass
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.runtime import from_dlpack
+
+    m, k = a.shape
+    n = b.shape[1]
+    if not 0 < v_amax_start < n:
+        raise ValueError(f"v_amax_start must lie in (0, N), got {v_amax_start} for N={n}")
+    variant = _VARIANTS[(n, k)]
+    c = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    partials = torch.empty(
+        (v_amax_partial_rows(m), n - v_amax_start), dtype=torch.float32, device=a.device
+    )
+    cute_a = from_dlpack(a.unsqueeze(-1), assumed_align=16)
+    cute_b = from_dlpack(b.T.unsqueeze(-1), assumed_align=16)
+    cute_c = from_dlpack(c.unsqueeze(-1), assumed_align=16)
+    cute_sa = from_dlpack(sa.reshape(m), assumed_align=4)
+    cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
+    cute_partials = from_dlpack(partials, assumed_align=4)
+    valid_m_i32 = cutlass.Int32(valid_m)
+    stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
+    key = (m, n, k, a.device.index or 0, variant, "v_amax", v_amax_start)
+    compiled = _COMPILED.get(key)
+    if compiled is None:
+        sm_count = torch.cuda.get_device_properties(a.device).multi_processor_count
+        compiled = _COMPILED[key] = _compile(
+            cute_a,
+            cute_b,
+            cute_c,
+            cute_partials,
+            cute_sa,
+            cute_sb,
+            valid_m_i32,
+            variant,
+            sm_count,
+            stream,
+            v_amax_start=v_amax_start,
+        )
+    compiled(cute_a, cute_b, cute_c, cute_partials, cute_sa, cute_sb, valid_m_i32, stream)
+    return c, partials
 
 
 SWIGLU_BLOCK: Final = 32  # gate / up columns per interleaved block (one 64x32 epilogue job each)
@@ -124,6 +187,7 @@ def fp8_cute_mm_swiglu(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """fc1 + rounded SwiGLU: b [K, N] col-major and sb [N] in swiglu_interleave_order.
     Returns BF16 products [M, N / 2] and FP32 per-row abs-max partials."""
+    import cutlass
     import cuda.bindings.driver as cuda
     from cutlass.cute.runtime import from_dlpack
 
@@ -142,6 +206,7 @@ def fp8_cute_mm_swiglu(
     cute_sa = from_dlpack(sa.reshape(m), assumed_align=4)
     cute_sb = from_dlpack(sb.reshape(n), assumed_align=4)
     cute_partials = from_dlpack(partials, assumed_align=4)
+    valid_m = cutlass.Int32(0)
     stream = cuda.CUstream(torch.cuda.current_stream(a.device).cuda_stream)
     key = (m, n, k, a.device.index or 0, variant, "swiglu")
     compiled = _COMPILED.get(key)
@@ -154,12 +219,13 @@ def fp8_cute_mm_swiglu(
             cute_partials,
             cute_sa,
             cute_sb,
+            valid_m,
             variant,
             sm_count,
             stream,
             swiglu=True,
         )
-    compiled(cute_a, cute_b, cute_c, cute_partials, cute_sa, cute_sb, stream)
+    compiled(cute_a, cute_b, cute_c, cute_partials, cute_sa, cute_sb, valid_m, stream)
     return c, partials
 
 

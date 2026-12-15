@@ -479,6 +479,78 @@ def test_gather_final_band_quant_fp8_matches_peer_rows_and_per_token_quant():
     or torch.cuda.get_device_capability()[0] != 12,
     reason="requires SM12x CUDA",
 )
+def test_qkv_v_amax_partials_match_in_kernel_v_amax_bit_exact():
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+        chunk_count,
+        qknorm_rope_sage_pack_module,
+    )
+    from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm, fp8_cute_mm_v_amax
+
+    shard, heads, world, used, eps = 4728, 56, 8, 37820, 1e-6
+    n, k = 3 * heads * 128, 5376
+    v_start = 2 * heads * 128
+    g = torch.Generator(device="cuda").manual_seed(303)
+    a = (torch.randn((shard, k), device="cuda", dtype=torch.float32, generator=g) * 4.0).to(torch.float8_e4m3fn)
+    b = (torch.randn((n, k), device="cuda", dtype=torch.float32, generator=g) * 4.0).to(torch.float8_e4m3fn).T
+    sa = torch.rand((shard, 1), device="cuda", dtype=torch.float32, generator=g) * 0.05 + 0.01
+    # Make the 4 trailing padded rows on rank 7 deliberately dominant so any valid_m masking bug fails immediately.
+    sa[4724:].fill_(100.0)
+    sb = torch.rand((1, n), device="cuda", dtype=torch.float32, generator=g) * 0.05 + 0.01
+
+    qw = torch.randn((128,), device="cuda", dtype=torch.bfloat16, generator=g) * 0.5 + 1.0
+    kw = torch.randn((128,), device="cuda", dtype=torch.bfloat16, generator=g) * 0.5 + 1.0
+    angles = torch.randn((shard, 48), device="cuda", dtype=torch.float32, generator=g)
+    cos_sin = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).to(torch.bfloat16).contiguous()
+    positions = torch.arange(shard, device="cuda", dtype=torch.int64)
+
+    mod = qknorm_rope_sage_pack_module()
+    local_heads = heads // world
+    chunk_bytes = ghp.band_chunk_bytes(shard, 1, 128)
+    per_rank = heads * (6 * 128 + 2)
+    c_ref = fp8_cute_mm(a, b, sa, sb)
+
+    # Check both interior rank (rank=1, local_used=4728) and tail-padded rank (rank=7, local_used=4724).
+    for rank in (1, 7):
+        local_used = max(0, min(shard, used - rank * shard))
+        c_new, v_partials = fp8_cute_mm_v_amax(
+            a, b, sa, sb, v_amax_start=v_start, valid_m=local_used
+        )
+        assert torch.equal(c_ref, c_new)
+
+        ref_buf = c_ref.clone()
+        fus_buf = c_new.clone()
+        rq, rk, rv = [t.view(shard, heads, 128) for t in ref_buf.split(heads * 128, dim=-1)]
+        fq, fk, fv = [t.view(shard, heads, 128) for t in fus_buf.split(heads * 128, dim=-1)]
+        ref_bands = [torch.zeros((world, chunk_bytes), dtype=torch.uint8, device="cuda") for _ in range(local_heads)]
+        fus_bands = [torch.zeros((world, chunk_bytes), dtype=torch.uint8, device="cuda") for _ in range(local_heads)]
+        ref_ptrs = torch.tensor([x.data_ptr() for x in ref_bands], dtype=torch.int64, device="cuda")
+        fus_ptrs = torch.tensor([x.data_ptr() for x in fus_bands], dtype=torch.int64, device="cuda")
+        kp = torch.empty((heads, chunk_count(shard), 128), dtype=torch.float32, device="cuda")
+        vp = torch.empty_like(kp)
+        ref_send = torch.empty((per_rank,), dtype=torch.float32, device="cuda")
+        fus_send = torch.empty((per_rank,), dtype=torch.float32, device="cuda")
+
+        mod.kv_stats_and_q_boundary(
+            rq, rk, rv, qw, kw, cos_sin, positions, ref_ptrs, kp, vp, ref_send, rank, world, used, eps
+        )
+        mod.kv_stats_from_v_partials_and_q_boundary(
+            fq, fk, fv, qw, kw, cos_sin, positions, fus_ptrs, kp, v_partials, fus_send, rank, world, used, eps
+        )
+        assert torch.equal(ref_send, fus_send)
+        assert torch.equal(rk, fk)
+        assert torch.equal(rv, fv)
+        assert torch.equal(v_partials.amax(dim=0), c_ref[:local_used, v_start:].float().abs().amax(dim=0))
+
+    _, zero_partials = fp8_cute_mm_v_amax(a, b, sa, sb, v_amax_start=v_start, valid_m=0)
+    assert float(zero_partials.abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] != 12,
+    reason="requires SM12x CUDA",
+)
 def test_wire_to_cake_pool_matches_triton_bit_exact_including_partial_cells():
     import triton
 

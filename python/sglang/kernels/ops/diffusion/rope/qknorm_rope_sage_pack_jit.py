@@ -37,6 +37,10 @@ def qknorm_rope_sage_pack_module() -> Module:
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::kv_stats_and_q_boundary",
             ),
             (
+                "kv_stats_from_v_partials_and_q_boundary",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::kv_stats_from_v_partials_and_q_boundary",
+            ),
+            (
                 "q_interior_pack",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::q_interior_pack",
             ),

@@ -141,6 +141,7 @@ class Sm120RowwiseGemmKernel:
         b_cache_evict_first: bool = False,
         c_store_evict_first: bool = False,
         swiglu: bool = False,
+        v_amax_start: int = 0,
     ):
         # SwiGLU epilogue for fc1 with B's columns in [gate 32 | up 32] blocks: epilogue job (m, 2k) holds gate columns and
         # job (m, 2k + 1) the matching up columns in the same registers of the same thread, which forms
@@ -152,6 +153,12 @@ class Sm120RowwiseGemmKernel:
             assert tuple(tile_shape_mnk) == (256, 192, 64) and mma_warps == 8 and epilogue_tile_n == 32, "SwiGLU pairs 64x32 jobs of tile256x192x64, atom4x2"
             assert dedup_scale_loads and not prefetch_scales and not reuse_column_scales, "SwiGLU loads each job's deduplicated scales"
             assert not write_raw and not promote_each_tile, "The raw operand carries the SwiGLU row abs-max partials"
+        # Optional column abs-max epilogue for qkv_proj: for output columns >= v_amax_start and rows < v_amax_valid_m,
+        # reduce |bf16(C[m, n])| per M-warp across the 4 M-subtiles of each 256-row tile into raw_output [4 * M_tiles, N - v_amax_start].
+        self.v_amax_start = v_amax_start
+        if v_amax_start > 0:
+            assert tuple(tile_shape_mnk) == (256, 192, 64) and mma_warps == 8 and epilogue_tile_n == 32, "v_amax requires tile256x192x64, atom4x2, epilogue 64x32"
+            assert not swiglu and not write_raw and not promote_each_tile, "v_amax uses the raw operand exclusively"
         self.c_tile_mn = (tile_shape_mnk[0], tile_shape_mnk[1] // 2 if swiglu else tile_shape_mnk[1])
         self.output_jobs = (self.c_tile_mn[0] // 64) * (self.c_tile_mn[1] // epilogue_tile_n)
         # Tile order only: bands of swizzle_size M tiles (sweep N inside a band) instead of bands of N tiles.
@@ -394,6 +401,7 @@ class Sm120RowwiseGemmKernel:
         raw_output: cute.Tensor,
         scale_a: cute.Tensor,
         scale_b: cute.Tensor,
+        v_amax_valid_m: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -528,6 +536,7 @@ class Sm120RowwiseGemmKernel:
             raw_output,
             scale_a,
             scale_b,
+            v_amax_valid_m,
             self.tiled_mma,
             self.cta_layout_mnk,
             self.a_smem_layout_staged,
@@ -556,6 +565,7 @@ class Sm120RowwiseGemmKernel:
         raw_output: cute.Tensor,
         scale_a: cute.Tensor,
         scale_b: cute.Tensor,
+        v_amax_valid_m: cutlass.Int32,
         tiled_mma: cute.TiledMma,
         cta_layout_mnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1134,8 +1144,13 @@ class Sm120RowwiseGemmKernel:
                     # Per row slot (M subtile m, row r of the thread's two): max |product| over this thread's columns.
                     swiglu_row_amax = cute.make_rmem_tensor((2 * epi_m_count,), cutlass.Float32)
                     swiglu_row_amax.fill(0.0)
+                if cutlass.const_expr(self.v_amax_start > 0):
+                    v_col_amax = cute.make_rmem_tensor((4,), cutlass.Float32)
+                    tile_has_v = (tile_coord_mnl[1] + 1) * self.tile_shape_mnk[1] > self.v_amax_start
 
                 for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                    if cutlass.const_expr(self.v_amax_start > 0 and epi_idx % epi_m_count == 0):
+                        v_col_amax.fill(0.0)
                     # Accumulator jobs behind output job epi_idx: itself, or with SwiGLU gate job (m, 2k) and up job
                     # (m, 2k + 1) (accumulator jobs are M-first: job (m, n) = m + 4n).
                     src_jobs = [epi_idx]
@@ -1223,6 +1238,11 @@ class Sm120RowwiseGemmKernel:
                                 sb = scale_b[global_n]
                         scaled_by_b = tRS_rAcc[acc_idx] * sb
                         tRS_rD[epi_v] = scaled_by_b * sa
+                        if cutlass.const_expr(self.v_amax_start > 0):
+                            if tile_has_v and global_n >= self.v_amax_start and global_m < v_amax_valid_m:
+                                v_bf16 = tRS_rD[epi_v].to(cutlass.BFloat16).to(cutlass.Float32)
+                                v_c = (epi_v % 2) + 2 * (epi_v // 4)
+                                v_col_amax[v_c] = cute.arch.fmax(v_col_amax[v_c], cute.math.abs(v_bf16))
                         if cutlass.const_expr(self.swiglu):
                             # The plain epilogue's BF16 gate and up values, then _silu_mul_fp8_kernel's rounded SwiGLU:
                             # act = bf16(div_rn(g, 1 + expf(-g))), product = bf16(f32(act) * u).
@@ -1289,6 +1309,22 @@ class Sm120RowwiseGemmKernel:
                             # TMA wait_group is local to the issuing warp. All writers
                             # must observe its completion before reusing the next buffer.
                             self.epilog_sync_barrier.arrive_and_wait()
+
+                    if cutlass.const_expr(self.v_amax_start > 0 and epi_idx % epi_m_count == epi_m_count - 1):
+                        if tile_has_v:
+                            for v_c in cutlass.range_constexpr(4):
+                                vm = v_col_amax[v_c]
+                                vm = cute.arch.fmax(vm, cute.arch.shuffle_sync_bfly(vm, offset=4))
+                                vm = cute.arch.fmax(vm, cute.arch.shuffle_sync_bfly(vm, offset=8))
+                                vm = cute.arch.fmax(vm, cute.arch.shuffle_sync_bfly(vm, offset=16))
+                                v_col_amax[v_c] = vm
+                            if tidx % 32 < 4:
+                                v_partial_row = 4 * tile_coord_mnl[0] + (warp_idx % 4)
+                                for v_c in cutlass.range_constexpr(4):
+                                    v_col_acc_idx = epi_idx * size_tRS_rD + 4 * (v_c // 2) + (v_c % 2)
+                                    v_col_global_n = tile_coord_mnl[1] * self.tile_shape_mnk[1] + r2s_coords[v_col_acc_idx][1]
+                                    if v_col_global_n >= self.v_amax_start and v_col_global_n < cute.size(scale_b):
+                                        raw_output[v_partial_row, v_col_global_n - self.v_amax_start] = v_col_amax[v_c]
 
                 if cutlass.const_expr(self.swiglu):
                     # The four lanes of a quad hold the same two rows of each M subtile: reduce across them, then

@@ -36,6 +36,7 @@ class QKNormRopeSpec(msgspec.Struct, frozen=True):
     cos_sin_cache: torch.Tensor
     positions: torch.Tensor
     eps: float
+    v_partials: torch.Tensor | None = None
 
 
 def _lowp():
@@ -628,23 +629,54 @@ class PreparedHeadPipeline:
             if fused_mod is not None:
                 assert qknorm_rope is not None
                 mod = fused_mod
-                mod.kv_stats_and_q_boundary(
-                    q,
-                    k,
-                    v,
-                    qknorm_rope.q_weight,
-                    qknorm_rope.k_weight,
-                    qknorm_rope.cos_sin_cache,
-                    qknorm_rope.positions,
-                    self._send_band_ptrs,
-                    self._k_partial,
-                    self._v_partial,
-                    self._send_stats_local,
-                    self.rank,
-                    self.world,
-                    self.used,
-                    qknorm_rope.eps,
+                v_partials = qknorm_rope.v_partials
+                use_ext_v_partials = (
+                    v_partials is not None
+                    and v_partials.is_cuda
+                    and v_partials.device == q.device
+                    and v_partials.dtype == torch.float32
+                    and v_partials.is_contiguous()
+                    and v_partials.ndim == 2
+                    and v_partials.shape[0] > 0
+                    and v_partials.shape[1] == self.heads * self.dim
                 )
+                if use_ext_v_partials:
+                    assert v_partials is not None
+                    mod.kv_stats_from_v_partials_and_q_boundary(
+                        q,
+                        k,
+                        v,
+                        qknorm_rope.q_weight,
+                        qknorm_rope.k_weight,
+                        qknorm_rope.cos_sin_cache,
+                        qknorm_rope.positions,
+                        self._send_band_ptrs,
+                        self._k_partial,
+                        v_partials,
+                        self._send_stats_local,
+                        self.rank,
+                        self.world,
+                        self.used,
+                        qknorm_rope.eps,
+                    )
+                else:
+                    mod.kv_stats_and_q_boundary(
+                        q,
+                        k,
+                        v,
+                        qknorm_rope.q_weight,
+                        qknorm_rope.k_weight,
+                        qknorm_rope.cos_sin_cache,
+                        qknorm_rope.positions,
+                        self._send_band_ptrs,
+                        self._k_partial,
+                        self._v_partial,
+                        self._send_stats_local,
+                        self.rank,
+                        self.world,
+                        self.used,
+                        qknorm_rope.eps,
+                    )
                 self._post_statistics(self._send_stats_local)
                 # Overlap interior Q norm+RoPE+amax+INT8 packing with the in-flight RDMA stats AllGather.
                 mod.q_interior_pack(
