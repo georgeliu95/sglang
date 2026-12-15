@@ -230,9 +230,6 @@ class PreparedHeadPipeline:
             specs,
             base_port=port,
             progress_group=port,
-            qps=4,
-            chunk=4 << 20,
-            window_bytes=None,
         )
         self._mesh_ref = [self.mesh]
         self._release = weakref.finalize(self, _close_mesh, self._mesh_ref, device)
