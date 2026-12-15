@@ -748,122 +748,135 @@ struct QuantKVBandParams {
 };
 
 template <bool kUsePDL>
-__global__ void quant_k_fused_amax_pack_band_kernel(const QuantKVBandParams __grid_constant__ p) {
+__global__ __launch_bounds__((kKGroup / 2u) * kRowLanes, 3)
+void quant_kv_fused_amax_pack_band_kernel(const QuantKVBandParams __grid_constant__ p) {
   using namespace device;
-  constexpr uint32_t kThreads = kKGroup * kRowLanes;  // 1024
+  constexpr uint32_t kTokensPerThread = 2u;
+  constexpr uint32_t kTokStride = kKGroup / kTokensPerThread;  // 32
+  constexpr uint32_t kThreads = kTokStride * kRowLanes;        // 512 (3 CTAs/SM on SM12x)
   const uint32_t slot = blockIdx.x;
   const uint32_t dest = blockIdx.y;
   const uint32_t head_id = dest * p.local_heads + p.band;
   const uint32_t group_id = p.k_first + slot;
-  const uint32_t token_in_group = threadIdx.x >> 4;
+  const uint32_t base_tok = threadIdx.x >> 4;
   const uint32_t row_lane = threadIdx.x & 15u;
-  const uint32_t global_token = group_id * kKGroup + token_in_group;
-  const bool valid = global_token >= p.global_offset && global_token < p.global_offset + p.shard;
-  const uint32_t local_token = valid ? (global_token - p.global_offset) : 0u;
+  uint8_t* const out = p.send_band + static_cast<uint64_t>(dest) * p.chunk_bytes;
+
+  bool valid[kTokensPerThread];
+  uint32_t local_token[kTokensPerThread];
+  uint32_t global_token[kTokensPerThread];
+#pragma unroll
+  for (uint32_t i = 0; i < kTokensPerThread; ++i) {
+    global_token[i] = group_id * kKGroup + base_tok + i * kTokStride;
+    valid[i] = global_token[i] >= p.global_offset && global_token[i] < p.global_offset + p.shard;
+    local_token[i] = valid[i] ? (global_token[i] - p.global_offset) : 0u;
+  }
 
   PDLWaitPrimary<kUsePDL>();
 
-  float xf[kElems];
-  float amax = 1e-7f;
-  if (valid) {
-    const void* k_row =
-        pointer::offset(p.k_ptr, local_token * p.k_stride_t_bytes, head_id * p.k_stride_h_bytes);
-    const StorageBF16 kvec = load_as<StorageBF16>(k_row, row_lane);
+  {
     const StorageBF16 mvec = load_as<StorageBF16>(p.k_mean_global + head_id * kHeadDim, row_lane);
-    const bool live = global_token < p.used;
+    StorageBF16 kvec[kTokensPerThread];
+    float amax = 1e-7f;
 #pragma unroll
-    for (uint32_t j = 0; j < kElems / 2; ++j) {
-      const auto kf = cast<fp32x2_t>(kvec[j]);
-      const auto mf = cast<fp32x2_t>(mvec[j]);
-      const float x0 = kf.x - mf.x;
-      const float x1 = kf.y - mf.y;
-      xf[2 * j] = x0;
-      xf[2 * j + 1] = x1;
-      if (live) {
-        amax = fmaxf(amax, fmaxf(fabsf(x0), fabsf(x1)));
+    for (uint32_t i = 0; i < kTokensPerThread; ++i) {
+      if (valid[i]) {
+        const void* k_row = pointer::offset(
+            p.k_ptr, local_token[i] * p.k_stride_t_bytes, head_id * p.k_stride_h_bytes);
+        kvec[i] = load_as<StorageBF16>(k_row, row_lane);
+        if (global_token[i] < p.used) {
+#pragma unroll
+          for (uint32_t j = 0; j < kElems / 2; ++j) {
+            const auto kf = cast<fp32x2_t>(kvec[i][j]);
+            const auto mf = cast<fp32x2_t>(mvec[j]);
+            amax = fmaxf(amax, fmaxf(fabsf(kf.x - mf.x), fabsf(kf.y - mf.y)));
+          }
+        }
       }
     }
-  }
 
-  const bool crosses = (group_id * kKGroup < p.global_offset) ||
-                       ((group_id + 1u) * kKGroup > p.global_offset + p.shard);
-  float amax_final;
-  if (!crosses) {
-    amax_final = block_reduce_max<kThreads>(amax);
-  } else {
-    amax_final = p.k_boundary_final[head_id * 2 + (slot == 0 ? 0u : 1u)];
-  }
+    const bool crosses = (group_id * kKGroup < p.global_offset) ||
+                         ((group_id + 1u) * kKGroup > p.global_offset + p.shard);
+    float amax_final;
+    if (!crosses) {
+      amax_final = block_reduce_max<kThreads>(amax);
+    } else {
+      amax_final = p.k_boundary_final[head_id * 2 + (slot == 0 ? 0u : 1u)];
+    }
 
-  uint8_t* out = p.send_band + static_cast<uint64_t>(dest) * p.chunk_bytes;
-  if (threadIdx.x == 0) {
-    auto* scales = reinterpret_cast<float*>(out + p.k_scale_offset);
-    scales[slot] = __fdividef(amax_final, 127.0f);
-    if (slot == 0) {
-      for (uint32_t s = p.k_touched; s < p.k_slots; ++s) {
-        scales[s] = 0.0f;
+    if (threadIdx.x == 0) {
+      auto* scales = reinterpret_cast<float*>(out + p.k_scale_offset);
+      scales[slot] = __fdividef(amax_final, 127.0f);
+      if (slot == 0) {
+        for (uint32_t s = p.k_touched; s < p.k_slots; ++s) {
+          scales[s] = 0.0f;
+        }
       }
     }
-  }
 
-  if (valid) {
     const float inv = __fdividef(127.0f, amax_final);
-    alignas(8) char4 q[2];
 #pragma unroll
-    for (uint32_t j = 0; j < 2; ++j) {
-      q[j] = make_char4(
-          float_to_int8_rn(xf[j * 4 + 0] * inv),
-          float_to_int8_rn(xf[j * 4 + 1] * inv),
-          float_to_int8_rn(xf[j * 4 + 2] * inv),
-          float_to_int8_rn(xf[j * 4 + 3] * inv));
+    for (uint32_t i = 0; i < kTokensPerThread; ++i) {
+      if (valid[i]) {
+        float xf[kElems];
+#pragma unroll
+        for (uint32_t j = 0; j < kElems / 2; ++j) {
+          const auto kf = cast<fp32x2_t>(kvec[i][j]);
+          const auto mf = cast<fp32x2_t>(mvec[j]);
+          xf[2 * j] = kf.x - mf.x;
+          xf[2 * j + 1] = kf.y - mf.y;
+        }
+        alignas(8) char4 q[2];
+#pragma unroll
+        for (uint32_t j = 0; j < 2; ++j) {
+          q[j] = make_char4(
+              float_to_int8_rn(xf[j * 4 + 0] * inv),
+              float_to_int8_rn(xf[j * 4 + 1] * inv),
+              float_to_int8_rn(xf[j * 4 + 2] * inv),
+              float_to_int8_rn(xf[j * 4 + 3] * inv));
+        }
+        const uint64_t dst_off =
+            p.main_bytes + static_cast<uint64_t>(local_token[i]) * kHeadDim + row_lane * kElems;
+        *reinterpret_cast<float2*>(out + dst_off) = *reinterpret_cast<const float2*>(&q[0]);
+      }
     }
-    const uint64_t dst_off =
-        p.main_bytes + static_cast<uint64_t>(local_token) * kHeadDim + row_lane * kElems;
-    *reinterpret_cast<float2*>(out + dst_off) = *reinterpret_cast<const float2*>(&q[0]);
   }
 
-  PDLTriggerSecondary<kUsePDL>();
-}
-
-template <bool kUsePDL>
-__global__ void quant_v_fp8_pack_band_kernel(const QuantKVBandParams __grid_constant__ p) {
-  using namespace device;
-  const uint64_t pack_id = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const uint64_t num_packs = static_cast<uint64_t>(p.shard) * kRowLanes;
-  if (pack_id >= num_packs) {
-    return;
-  }
-  const uint32_t row_lane = static_cast<uint32_t>(pack_id % kRowLanes);
-  const uint32_t local_token = static_cast<uint32_t>(pack_id / kRowLanes);
-  const uint32_t dest = blockIdx.y;
-  const uint32_t head_id = dest * p.local_heads + p.band;
-  const uint32_t d_base = row_lane * kElems;
-
-  PDLWaitPrimary<kUsePDL>();
-
-  const void* v_row =
-      pointer::offset(p.v_ptr, local_token * p.v_stride_t_bytes, head_id * p.v_stride_h_bytes);
-  const StorageBF16 vvec = load_as<StorageBF16>(v_row, row_lane);
-  const float* sptr = p.v_scale_global + head_id * kHeadDim + d_base;
-  alignas(16) float sval[kElems];
-  *reinterpret_cast<float4*>(&sval[0]) = *reinterpret_cast<const float4*>(sptr);
-  *reinterpret_cast<float4*>(&sval[4]) = *reinterpret_cast<const float4*>(sptr + 4);
-
-  float xf[kElems];
+  if (valid[0] || valid[1]) {
+    const uint32_t d_base = row_lane * kElems;
+    const float* sptr = p.v_scale_global + head_id * kHeadDim + d_base;
+    alignas(16) float sval[kElems];
+    *reinterpret_cast<float4*>(&sval[0]) = *reinterpret_cast<const float4*>(sptr);
+    *reinterpret_cast<float4*>(&sval[4]) = *reinterpret_cast<const float4*>(sptr + 4);
+    float v_inv[kElems];
 #pragma unroll
-  for (uint32_t j = 0; j < kElems / 2; ++j) {
-    const auto vf = cast<fp32x2_t>(vvec[j]);
-    const float am0 = __bfloat162float(__float2bfloat16_rn(sval[2 * j] * kVScaleMax));
-    const float am1 = __bfloat162float(__float2bfloat16_rn(sval[2 * j + 1] * kVScaleMax));
-    xf[2 * j] = (am0 == 0.0f) ? 0.0f : vf.x * __fdividef(kVScaleMax, am0);
-    xf[2 * j + 1] = (am1 == 0.0f) ? 0.0f : vf.y * __fdividef(kVScaleMax, am1);
-  }
-  alignas(8) uint32_t out_fp8[2];
-  floatx4_to_e4m3x4(out_fp8, xf, xf + 2);
-  floatx4_to_e4m3x4(out_fp8 + 1, xf + 4, xf + 6);
+    for (uint32_t j = 0; j < kElems; ++j) {
+      const float am = __bfloat162float(__float2bfloat16_rn(sval[j] * kVScaleMax));
+      v_inv[j] = (am == 0.0f) ? 0.0f : __fdividef(kVScaleMax, am);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < kTokensPerThread; ++i) {
+      if (valid[i]) {
+        const void* v_row = pointer::offset(
+            p.v_ptr, local_token[i] * p.v_stride_t_bytes, head_id * p.v_stride_h_bytes);
+        const StorageBF16 vvec = load_as<StorageBF16>(v_row, row_lane);
+        float xf[kElems];
+#pragma unroll
+        for (uint32_t j = 0; j < kElems / 2; ++j) {
+          const auto vf = cast<fp32x2_t>(vvec[j]);
+          xf[2 * j] = (v_inv[2 * j] == 0.0f) ? 0.0f : vf.x * v_inv[2 * j];
+          xf[2 * j + 1] = (v_inv[2 * j + 1] == 0.0f) ? 0.0f : vf.y * v_inv[2 * j + 1];
+        }
+        alignas(8) uint32_t out_fp8[2];
+        floatx4_to_e4m3x4(out_fp8, xf, xf + 2);
+        floatx4_to_e4m3x4(out_fp8 + 1, xf + 4, xf + 6);
 
-  uint8_t* out = p.send_band + static_cast<uint64_t>(dest) * p.chunk_bytes + 2 * p.main_bytes +
-                 static_cast<uint64_t>(local_token) * kHeadDim + d_base;
-  *reinterpret_cast<uint2*>(out) = *reinterpret_cast<const uint2*>(out_fp8);
+        uint8_t* v_out =
+            out + 2 * p.main_bytes + static_cast<uint64_t>(local_token[i]) * kHeadDim + d_base;
+        *reinterpret_cast<uint2*>(v_out) = *reinterpret_cast<const uint2*>(out_fp8);
+      }
+    }
+  }
 
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -919,6 +932,95 @@ __global__ void gather_final_band_quant_fp8_kernel(
         v = load_as<StorageBF16>(src, vec_in_head);
       } else {
         v = load_as<StorageBF16>(out_row, idx);
+      }
+      reg[it] = v;
+#pragma unroll
+      for (uint32_t j = 0; j < kElems / 2; ++j) {
+        const auto f = cast<fp32x2_t>(v[j]);
+        max_val = fmaxf(max_val, fmaxf(fabsf(f.x), fabsf(f.y)));
+      }
+    }
+  }
+
+  const float row_max = block_reduce_max<kThreads>(max_val);
+  const float scale = row_max / kFp8Max;
+  if (threadIdx.x == 0) {
+    p.output_s[t] = scale;
+  }
+  const float scale_inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
+  uint8_t* dst_row = p.output_q + static_cast<uint64_t>(t) * hidden_dim;
+
+#pragma unroll
+  for (uint32_t it = 0; it < kMaxIters; ++it) {
+    const uint32_t idx = it * kThreads + threadIdx.x;
+    if (idx < num_vecs) {
+      float xf[kElems];
+#pragma unroll
+      for (uint32_t j = 0; j < kElems / 2; ++j) {
+        const auto f = cast<fp32x2_t>(reg[it][j]);
+        xf[2 * j] = fmaxf(fminf(f.x * scale_inv, kFp8Max), -kFp8Max);
+        xf[2 * j + 1] = fmaxf(fminf(f.y * scale_inv, kFp8Max), -kFp8Max);
+      }
+      alignas(8) uint32_t out_fp8[2];
+      floatx4_to_e4m3x4(out_fp8, xf, xf + 2);
+      floatx4_to_e4m3x4(out_fp8 + 1, xf + 4, xf + 6);
+      *reinterpret_cast<uint2*>(dst_row + static_cast<uint64_t>(idx) * kElems) =
+          *reinterpret_cast<const uint2*>(out_fp8);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+struct GatherAllBandsQuantFP8Params {
+  const uint8_t* __restrict__ own_output;
+  const uint64_t* __restrict__ recv_band_ptrs;
+  uint8_t* __restrict__ output_q;
+  float* __restrict__ output_s;
+  uint64_t recv_peer_stride_bytes;
+  uint32_t shard;
+  uint32_t num_heads;
+  uint32_t local_heads;
+  uint32_t own_rank;
+};
+
+template <bool kUsePDL>
+__global__ void gather_all_bands_quant_fp8_kernel(
+    const GatherAllBandsQuantFP8Params __grid_constant__ p) {
+  using namespace device;
+  constexpr uint32_t kThreads = 256;
+  constexpr uint32_t kMaxIters = 4;  // supports up to 64 heads (1024 16B vectors per row)
+  constexpr float kFp8Max = 448.0f;
+
+  const uint32_t t = blockIdx.x;
+  const uint32_t hidden_dim = p.num_heads * kHeadDim;
+  const uint32_t num_vecs = p.num_heads * kRowLanes;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  StorageBF16 reg[kMaxIters];
+  float max_val = 0.0f;
+  const uint8_t* own_row =
+      p.own_output + static_cast<uint64_t>(t) * p.local_heads * kHeadDim * sizeof(bf16_t);
+
+#pragma unroll
+  for (uint32_t it = 0; it < kMaxIters; ++it) {
+    const uint32_t idx = it * kThreads + threadIdx.x;
+    if (idx < num_vecs) {
+      const uint32_t head = idx >> 4;
+      const uint32_t vec_in_head = idx & 15u;
+      const uint32_t peer = head / p.local_heads;
+      const uint32_t band = head - peer * p.local_heads;
+      StorageBF16 v;
+      if (peer == p.own_rank) {
+        v = load_as<StorageBF16>(
+            own_row + static_cast<uint64_t>(band) * kHeadDim * sizeof(bf16_t), vec_in_head);
+      } else {
+        const uint8_t* band_base = reinterpret_cast<const uint8_t*>(p.recv_band_ptrs[band]);
+        const uint8_t* src = band_base +
+                             static_cast<uint64_t>(peer) * p.recv_peer_stride_bytes +
+                             static_cast<uint64_t>(t) * kHeadDim * sizeof(bf16_t);
+        v = load_as<StorageBF16>(src, vec_in_head);
       }
       reg[it] = v;
 #pragma unroll
@@ -1662,12 +1764,8 @@ struct QKNormRopeSagePackOps {
     };
 
     const auto dev = device.unwrap();
-    LaunchKernel(dim3(k_touched, world_u), kKGroup * kRowLanes, dev)
-        .enable_pdl(kUsePDL)(quant_k_fused_amax_pack_band_kernel<kUsePDL>, kv_params);
-
-    const uint32_t v_blocks = div_ceil(shard * kRowLanes, 256u);
-    LaunchKernel(dim3(v_blocks, world_u), 256, dev)
-        .enable_pdl(kUsePDL)(quant_v_fp8_pack_band_kernel<kUsePDL>, kv_params);
+    LaunchKernel(dim3(k_touched, world_u), (kKGroup / 2u) * kRowLanes, dev)
+        .enable_pdl(kUsePDL)(quant_kv_fused_amax_pack_band_kernel<kUsePDL>, kv_params);
   }
 
   static void gather_final_band_quant_fp8(
@@ -1725,6 +1823,66 @@ struct QKNormRopeSagePackOps {
     };
     LaunchKernel(dim3(shard), 256, device.unwrap())
         .enable_pdl(kUsePDL)(gather_final_band_quant_fp8_kernel<kUsePDL>, params);
+  }
+
+  static void gather_all_bands_quant_fp8(
+      const tvm::ffi::TensorView own_output,
+      const tvm::ffi::TensorView recv_band_ptrs,
+      const tvm::ffi::TensorView output_q,
+      const tvm::ffi::TensorView output_s,
+      int64_t recv_peer_stride_bytes,
+      int64_t own_rank,
+      int64_t world) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    auto T = SymbolicSize{"shard"};
+    auto L = SymbolicSize{"local_heads"};
+    auto D = SymbolicSize{"dim"};
+    D.set_value(kHeadDim);
+    auto HD = SymbolicSize{"hidden"};
+
+    TensorMatcher({T, L, D}).with_dtype<bf16_t>().with_device(device).verify(own_output);
+    TensorMatcher({L}).with_dtype<int64_t>().with_device(device).verify(recv_band_ptrs);
+    TensorMatcher({T, HD}).with_dtype<uint8_t>().with_device(device).verify(output_q);
+    TensorMatcher({T, 1}).with_dtype<float>().with_device(device).verify(output_s);
+
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t local_heads_i64 = L.unwrap();
+    const int64_t hd_i64 = HD.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(own_rank >= 0 && own_rank < world, "own_rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0xffffffffll, "shard out of range");
+    RuntimeCheck(
+        local_heads_i64 > 0 && local_heads_i64 <= 64 && local_heads_i64 * world <= 64,
+        "gather_all_bands_quant_fp8 requires total heads in [1, 64]");
+    const int64_t num_heads_i64 = local_heads_i64 * world;
+    RuntimeCheck(hd_i64 == num_heads_i64 * static_cast<int64_t>(kHeadDim), "output_q width mismatch");
+    const int64_t min_peer_stride =
+        shard_i64 * static_cast<int64_t>(kHeadDim) * static_cast<int64_t>(sizeof(bf16_t));
+    RuntimeCheck(
+        recv_peer_stride_bytes >= min_peer_stride && recv_peer_stride_bytes % 16 == 0,
+        "recv_peer_stride_bytes misaligned or too small");
+    RuntimeCheck(
+        reinterpret_cast<uintptr_t>(own_output.data_ptr()) % 16u == 0u,
+        "own_output must be 16-byte aligned");
+    RuntimeCheck(
+        reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 8u == 0u,
+        "output_q must be 8-byte aligned");
+
+    const GatherAllBandsQuantFP8Params params{
+        .own_output = static_cast<const uint8_t*>(own_output.data_ptr()),
+        .recv_band_ptrs = static_cast<const uint64_t*>(recv_band_ptrs.data_ptr()),
+        .output_q = static_cast<uint8_t*>(output_q.data_ptr()),
+        .output_s = static_cast<float*>(output_s.data_ptr()),
+        .recv_peer_stride_bytes = static_cast<uint64_t>(recv_peer_stride_bytes),
+        .shard = static_cast<uint32_t>(shard_i64),
+        .num_heads = static_cast<uint32_t>(num_heads_i64),
+        .local_heads = static_cast<uint32_t>(local_heads_i64),
+        .own_rank = static_cast<uint32_t>(own_rank),
+    };
+    LaunchKernel(dim3(static_cast<uint32_t>(shard_i64)), 256, device.unwrap())
+        .enable_pdl(kUsePDL)(gather_all_bands_quant_fp8_kernel<kUsePDL>, params);
   }
 
   static void wire_to_cake_impl(

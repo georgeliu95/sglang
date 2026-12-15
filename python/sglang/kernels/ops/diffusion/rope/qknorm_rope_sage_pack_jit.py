@@ -57,6 +57,10 @@ def qknorm_rope_sage_pack_module() -> Module:
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::gather_final_band_quant_fp8",
             ),
             (
+                "gather_all_bands_quant_fp8",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::gather_all_bands_quant_fp8",
+            ),
+            (
                 "wire_to_cake",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake",
             ),

@@ -697,6 +697,79 @@ def test_strategy_cache_replaces_stale_component_instance():
     assert manager._strategy_cache["transformer"][0] is second_module
 
 
+def test_shared_pool_finish_request_skips_empty_cache_when_all_resident(monkeypatch):
+    """Fully resident shared-memory pipelines keep allocator segments across back-to-back requests."""
+    server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False,
+        residency_mode=lambda _component_name: "resident",
+        explicit_residency_mode=lambda _component_name: None,
+    )
+    pipeline = SimpleNamespace(
+        modules={
+            "text_encoder": torch.nn.Linear(2, 2),
+            "transformer": torch.nn.Linear(2, 2),
+            "video_vae": torch.nn.Linear(2, 2),
+        },
+        _stage_name_mapping={},
+        component_residency_strategies={},
+    )
+    manager = ComponentResidencyManager(pipeline, server_args)
+    empty_cache = Mock()
+    drop_cache = Mock()
+    monkeypatch.delenv("SGLANG_DIFFUSION_DEBUG_HOST_MEMORY", raising=False)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda: SimpleNamespace(is_available=lambda: True, empty_cache=empty_cache),
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.managers.memory_managers.component_manager._drop_resident_checkpoint_cache_enabled",
+        lambda: True,
+    )
+    monkeypatch.setattr(manager, "_drop_resident_checkpoint_cache", drop_cache)
+
+    manager.finish_request()
+
+    empty_cache.assert_not_called()
+    drop_cache.assert_called_once_with()
+
+
+def test_shared_pool_finish_request_empties_cache_when_any_component_offloaded(
+    monkeypatch,
+):
+    """Shared-memory pipelines still release allocator cache when any component is offloaded."""
+    server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False,
+        residency_mode=lambda name: "component-offload"
+        if name == "text_encoder"
+        else "resident",
+        explicit_residency_mode=lambda _component_name: None,
+    )
+    pipeline = SimpleNamespace(
+        modules={
+            "text_encoder": torch.nn.Linear(2, 2),
+            "transformer": torch.nn.Linear(2, 2),
+        },
+        _stage_name_mapping={},
+        component_residency_strategies={},
+    )
+    manager = ComponentResidencyManager(pipeline, server_args)
+    empty_cache = Mock()
+    monkeypatch.delenv("SGLANG_DIFFUSION_DEBUG_HOST_MEMORY", raising=False)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    monkeypatch.setattr(current_platform, "is_mps", lambda: False)
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda: SimpleNamespace(is_available=lambda: True, empty_cache=empty_cache),
+    )
+
+    manager.finish_request()
+
+    empty_cache.assert_called_once_with()
+
+
 def test_forget_module_clears_active_manager_references():
     pipeline = SimpleNamespace(
         modules={},

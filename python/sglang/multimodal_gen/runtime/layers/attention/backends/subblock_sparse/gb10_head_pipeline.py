@@ -210,6 +210,24 @@ class PreparedHeadPipeline:
             .expand(1, 1, blocks, blocks)
             .contiguous()
         )
+        # One scratch slot per attention stream (caller for even bands, attn_stream for odd bands).
+        num_attn_slots = 2 if self.attn_stream is not None else 1
+        self._pool_q = [
+            torch.empty((1, blocks * 4, self.dim), device=device, dtype=torch.bfloat16)
+            for _ in range(num_attn_slots)
+        ]
+        self._pool_k = [
+            torch.empty((1, blocks * 4, self.dim), device=device, dtype=torch.bfloat16)
+            for _ in range(num_attn_slots)
+        ]
+        self._scores = [
+            torch.empty((1, blocks, blocks), device=device, dtype=torch.float32)
+            for _ in range(num_attn_slots)
+        ]
+        self._attn_out = [
+            torch.empty_like(self.cake[0].q, dtype=torch.bfloat16)
+            for _ in range(num_attn_slots)
+        ]
         lowp = _lowp()
         self.q_early = self.shard % lowp.Q_GROUP == 0
         self.q_early_bands = min(_Q_EARLY_BANDS, len(self.bands))
@@ -267,6 +285,26 @@ class PreparedHeadPipeline:
             dtype=torch.int64,
             device=device,
         )
+        self._recv_out_band_ptrs = torch.tensor(
+            [band.data_ptr() for band in self.recv_out_band],
+            dtype=torch.int64,
+            device=device,
+        )
+        self._recv_out_peer_stride_bytes = (
+            self.recv_out_band[0].stride(0) * self.recv_out_band[0].element_size()
+        )
+        self._recv_out_all_band_eligible = all(
+            band.is_contiguous()
+            and band.data_ptr() % 16 == 0
+            and band.stride(0) * band.element_size() == self._recv_out_peer_stride_bytes
+            for band in self.recv_out_band
+        ) and self._recv_out_peer_stride_bytes % 16 == 0
+        self._own_out = torch.empty(
+            (self.shard, self.local_heads, self.dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        self._own_out_i32 = self._own_out.view(self.shard, -1).view(torch.int32)
         self._k_partial = torch.empty(
             (self.heads, chunk_count(self.shard), self.dim),
             dtype=torch.float32,
@@ -386,6 +424,16 @@ class PreparedHeadPipeline:
         else:
             self.mesh.wait(slot, stream, peers=(peer,))
 
+    def _wait_output_band(self, g: int, stream: torch.cuda.Stream) -> None:
+        slot = self.groups + g
+        if self.mesh.wait_arrivals(slot, stream):
+            self._output_unsent = True
+        else:
+            self.mesh.wait(slot, stream)
+
+    def _attn_slot(self, g: int) -> int:
+        return 0 if self.attn_stream is None else (g & 1)
+
     def _prepare_band(
         self,
         g: int,
@@ -412,11 +460,9 @@ class PreparedHeadPipeline:
         counts = None
         if cuda_mod is not None and cake.count == 1:
             if routed and schedule.n_q == 4 and schedule.n_k == 4:
-                nq = blocks * 4
-                pq = torch.empty(
-                    (1, nq, self.dim), device=self.device, dtype=torch.bfloat16
-                )
-                pk = torch.empty_like(pq)
+                slot = self._attn_slot(g)
+                pq = self._pool_q[slot]
+                pk = self._pool_k[slot]
                 cuda_mod.wire_to_cake_pool(
                     self.recv_band[g],
                     self.send_band[g],
@@ -439,9 +485,7 @@ class PreparedHeadPipeline:
                     cake.q_scale,
                     cake.k_scale,
                 )
-                scores = torch.empty(
-                    (1, blocks, blocks), device=self.device, dtype=torch.float32
-                )
+                scores = self._scores[slot]
                 n_valid = -(-self.used // 16)
                 fused_scores(
                     pq,
@@ -506,7 +550,12 @@ class PreparedHeadPipeline:
         return (cq, ck, cv, cqs, cks, index, topk, sizes, counts)
 
     def _attend(
-        self, prepared: tuple, v_scale: torch.Tensor, softmax_scale: float
+        self,
+        prepared: tuple,
+        v_scale: torch.Tensor,
+        softmax_scale: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
             load_bsa_attn_sm120_blk64_sage_fwd,
@@ -514,6 +563,11 @@ class PreparedHeadPipeline:
 
         cq, ck, cv, cqs, cks, index, topk, sizes, counts = prepared
         sage_fwd = load_bsa_attn_sm120_blk64_sage_fwd()
+        out_buf = (
+            out
+            if out is not None and out.shape == cq.shape
+            else torch.empty_like(cq, dtype=torch.bfloat16)
+        )
         return sage_fwd(
             cq,
             ck,
@@ -526,7 +580,7 @@ class PreparedHeadPipeline:
             block_sizes=sizes,
             q2k_block_nums=counts,
             softmax_scale=softmax_scale,
-            out=torch.empty_like(cq, dtype=torch.bfloat16),
+            out=out_buf,
             uniform_block_count=counts is None,
             contiguous_block_indices=False,
             backend="cake",
@@ -758,10 +812,21 @@ class PreparedHeadPipeline:
                     self.mesh.wait(g, receive_stream)
                     ready_tokens.append(deps.signal(("ready", g), receive_stream))
 
-            output = torch.empty(
-                (self.shard, self.heads, self.dim), device=q.device, dtype=q.dtype
+            fuse_all_out_bands = (
+                out_quant_mod is not None and self._recv_out_all_band_eligible
             )
-            output.record_stream(arrive_stream)
+            output: torch.Tensor | None = None
+            output_i32: torch.Tensor
+            if fuse_all_out_bands:
+                output_i32 = self._own_out_i32
+            else:
+                output = torch.empty(
+                    (self.shard, self.heads, self.dim), device=q.device, dtype=q.dtype
+                )
+                output.record_stream(arrive_stream)
+                if self.attn_stream is not None:
+                    output.record_stream(self.attn_stream)
+                output_i32 = output.view(self.shard, -1).view(torch.int32)
             output_q: torch.Tensor | None = None
             output_s: torch.Tensor | None = None
             if out_quant_mod is not None:
@@ -776,13 +841,11 @@ class PreparedHeadPipeline:
                 output_q.record_stream(arrive_stream)
                 output_s.record_stream(arrive_stream)
             if self.attn_stream is not None:
-                output.record_stream(self.attn_stream)
                 v_scale_global.record_stream(self.attn_stream)
                 if mask is not None:
                     mask.record_stream(self.attn_stream)
                 deps.link("caller>attn", caller, self.attn_stream)
-            output_i32 = output.view(self.shard, -1).view(torch.int32)
-            row_bytes = self.heads * self.dim * output.element_size()
+            row_bytes = self.heads * self.dim * q.element_size()
 
             for g, (head_start, count) in enumerate(self.bands):
                 start = self.rank * self.local_heads + head_start
@@ -798,15 +861,25 @@ class PreparedHeadPipeline:
                         g, schedule, mask, routed, softmax_scale, cuda_mod=cuda_band_mod
                     )
                     vs = v_scale_global[:, start : start + count].contiguous()
-                    attn = self._attend(band, vs, softmax_scale)
+                    attn = self._attend(
+                        band,
+                        vs,
+                        softmax_scale,
+                        out=self._attn_out[self._attn_slot(g)],
+                    )
                     del band
 
+                    own_col = (
+                        head_start * (self.dim // 2)
+                        if fuse_all_out_bands
+                        else (self.rank * self.local_heads + head_start)
+                        * (self.dim // 2)
+                    )
                     scatter_bf16_output(
                         attn,
                         output_i32,
                         self.send_out_band[g],
-                        own_col=(self.rank * self.local_heads + head_start)
-                        * (self.dim // 2),
+                        own_col=own_col,
                         own_rank=self.rank,
                         shard=self.shard,
                         used=self.used,
@@ -818,12 +891,30 @@ class PreparedHeadPipeline:
                     self.mesh.post(self.groups + g, comm)
                     posted = deps.signal(("posted", g), comm)
 
-                width_bytes = count * self.dim * output.element_size()
+                width_bytes = count * self.dim * q.element_size()
                 with torch.cuda.stream(arrive_stream):
                     deps.wait(("posted", g), arrive_stream, posted)
-                    if g == len(self.bands) - 1:
+                    if fuse_all_out_bands:
+                        self._wait_output_band(g, arrive_stream)
+                        if g == len(self.bands) - 1:
+                            assert (
+                                out_quant_mod is not None
+                                and output_q is not None
+                                and output_s is not None
+                            )
+                            out_quant_mod.gather_all_bands_quant_fp8(
+                                self._own_out,
+                                self._recv_out_band_ptrs,
+                                output_q.view(torch.uint8),
+                                output_s,
+                                self._recv_out_peer_stride_bytes,
+                                self.rank,
+                                self.world,
+                            )
+                    elif g == len(self.bands) - 1:
                         for peer in self.mesh.arrival_order:
                             self._wait_output_peer(peer, g, arrive_stream)
+                        assert output is not None
                         if out_quant_mod is not None:
                             assert output_q is not None and output_s is not None
                             out_quant_mod.gather_final_band_quant_fp8(
@@ -845,6 +936,7 @@ class PreparedHeadPipeline:
                                 self.rank,
                             ).submit()
                     else:
+                        assert output is not None
                         for peer in self.mesh.arrival_order:
                             self._wait_output_peer(peer, g, arrive_stream)
                             col_bytes = (
@@ -880,6 +972,7 @@ class PreparedHeadPipeline:
             self.mesh.check()
             if output_q is not None and output_s is not None:
                 return (output_q, output_s)
+            assert output is not None
             return output
         except BaseException:
             # Propagate any rank-local kernel/submission failure to peers so they do not wait forever.

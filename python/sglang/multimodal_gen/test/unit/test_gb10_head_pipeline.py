@@ -638,3 +638,67 @@ def test_wire_to_cake_pool_matches_triton_bit_exact_including_partial_cells():
         assert torch.equal(rq, fus_dense.q) and torch.equal(rk, fus_dense.k)
         assert torch.equal(rv.view(torch.uint8), fus_dense.v.view(torch.uint8))
         assert torch.equal(rqs, fus_dense.q_scale) and torch.equal(rks, fus_dense.k_scale)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] != 12,
+    reason="gather_all_bands_quant_fp8 requires SM12x CUDA",
+)
+def test_gather_all_bands_quant_fp8_matches_final_band_bit_exact():
+    """All-band direct gather + FP8 quant must match gather_final_band_quant_fp8 bit-for-bit."""
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+        qknorm_rope_sage_pack_module,
+    )
+
+    mod = qknorm_rope_sage_pack_module()
+    g = torch.Generator(device="cuda").manual_seed(20261215)
+    for world, heads, shard, own_rank, pad_bf16 in [
+        (8, 56, 256, 0, 0),
+        (8, 56, 256, 5, 64),
+        (4, 56, 128, 3, 0),
+        (2, 28, 64, 1, 128),
+    ]:
+        local_heads = heads // world
+        slot_bf16 = shard * 128 + pad_bf16
+        full = torch.randn((shard, heads, 128), device="cuda", dtype=torch.bfloat16, generator=g)
+        # Zero row exercises the scale == 0 branch.
+        full[0].zero_()
+        recv_bands = [
+            torch.zeros((world, slot_bf16), device="cuda", dtype=torch.bfloat16)
+            for _ in range(local_heads)
+        ]
+        for band in range(local_heads):
+            for peer in range(world):
+                if peer == own_rank:
+                    # Poison own peer slot to confirm kernel reads own_output instead.
+                    recv_bands[band][peer, : shard * 128].fill_(999.0)
+                else:
+                    head = peer * local_heads + band
+                    recv_bands[band][peer, : shard * 128].copy_(
+                        full[:, head, :].reshape(-1)
+                    )
+
+        ref_in = full.clone()
+        # Poison final-band peer columns in ref_in to match gather_final_band contract.
+        for peer in range(world):
+            if peer != own_rank:
+                ref_in[:, peer * local_heads + (local_heads - 1), :].fill_(-777.0)
+        ref_q = torch.empty((shard, heads * 128), device="cuda", dtype=torch.uint8)
+        ref_s = torch.empty((shard, 1), device="cuda", dtype=torch.float32)
+        mod.gather_final_band_quant_fp8(
+            ref_in, recv_bands[-1], ref_q, ref_s, own_rank, world
+        )
+
+        own_out = full[:, own_rank * local_heads : (own_rank + 1) * local_heads, :].contiguous()
+        ptrs = torch.tensor(
+            [b.data_ptr() for b in recv_bands], dtype=torch.int64, device="cuda"
+        )
+        got_q = torch.empty_like(ref_q)
+        got_s = torch.empty_like(ref_s)
+        mod.gather_all_bands_quant_fp8(
+            own_out, ptrs, got_q, got_s, slot_bf16 * 2, own_rank, world
+        )
+        assert torch.equal(ref_q, got_q)
+        assert torch.equal(ref_s, got_s)

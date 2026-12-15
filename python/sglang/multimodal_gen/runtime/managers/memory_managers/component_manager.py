@@ -682,9 +682,12 @@ class ComponentResidencyManager:
             current_platform.device_shares_host_memory()
             and torch.get_device_module().is_available()
         ):
-            # One pool: every byte the caching allocator keeps reserved between
-            # requests is page cache the next request's streamed encoder cannot use.
-            torch.get_device_module().empty_cache()
+            # One pool: release allocator segments between requests when a
+            # non-resident component needs shared page cache or host memory
+            # diagnostics are active; fully resident pipelines rely on the
+            # worker's idle release to avoid per-request VM remap churn.
+            if self._needs_shared_pool_cache_release():
+                torch.get_device_module().empty_cache()
             if _drop_resident_checkpoint_cache_enabled():
                 self._drop_resident_checkpoint_cache()
             if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
@@ -698,6 +701,21 @@ class ComponentResidencyManager:
                     label=f"after request {self._debug_requests_seen}",
                 )
         self._prefetch_next_request()
+
+    def _needs_shared_pool_cache_release(self) -> bool:
+        if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
+            return True
+        modules: dict[str, nn.Module] = {}
+        for name, module in self.pipeline.modules.items():
+            if isinstance(module, nn.Module):
+                modules[name] = module
+        for name, module in self._modules_seen.items():
+            if isinstance(module, nn.Module):
+                modules[name] = module
+        for name, module in modules.items():
+            if not isinstance(self.strategy_for(name, module), ResidentStrategy):
+                return True
+        return False
 
     def _drop_resident_checkpoint_cache(self) -> None:
         """posix_fadvise(DONTNEED) over the checkpoint files of every component resident on the device.
