@@ -48,6 +48,18 @@ def qknorm_rope_sage_pack_module() -> Module:
                 "quant_kv_fused_band",
                 f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::quant_kv_fused_band",
             ),
+            (
+                "gather_final_band_quant_fp8",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::gather_final_band_quant_fp8",
+            ),
+            (
+                "wire_to_cake",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake",
+            ),
+            (
+                "wire_to_cake_pool",
+                f"qknorm_rope_sage_pack::QKNormRopeSagePackOps<{args}>::wire_to_cake_pool",
+            ),
         ],
     )
 

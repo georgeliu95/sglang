@@ -274,7 +274,8 @@ def _try_head_pipeline_forward(
     run_dense: bool,
     transport,
     qknorm_rope=None,
-) -> torch.Tensor | None:
+    return_token_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     if (
         transport is not None
         or not query.is_cuda
@@ -305,6 +306,7 @@ def _try_head_pipeline_forward(
         schedule=impl.schedule,
         routed=not run_dense,
         qknorm_rope=qknorm_rope,
+        return_token_fp8=return_token_fp8,
     )
     logger.info_once(
         "MiniMax H3 prepared Sage QKV + GB10 BF16 head-group RDMA overlap (%s) active",
@@ -326,6 +328,7 @@ def prepared_subblock_sage_attention_forward(
     query_block_mask=None,
     transport=None,
     qknorm_rope=None,
+    return_token_fp8: bool = False,
 ):
     """Return rank-local output, or decline before prepared QKV exchange.
 
@@ -423,6 +426,7 @@ def prepared_subblock_sage_attention_forward(
         run_dense=run_dense,
         transport=transport,
         qknorm_rope=qknorm_rope,
+        return_token_fp8=return_token_fp8,
     )
     if pipelined is not None:
         return pipelined

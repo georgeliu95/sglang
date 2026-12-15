@@ -1352,7 +1352,8 @@ def _minimax_h3_qknorm_rope_prepared_sage_attention(
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
     subblock_sparse_query_block_mask: torch.Tensor | None,
-) -> torch.Tensor | None:
+    return_token_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """Fuse QK-RMSNorm + RoPE into the GB10 prepared-Sage head-group RDMA pipeline.
 
     Returns None without mutating q/k/v whenever the fused GB10 head-pipeline
@@ -1412,6 +1413,7 @@ def _minimax_h3_qknorm_rope_prepared_sage_attention(
             positions=positions,
             eps=attention.q_norm.eps,
         ),
+        return_token_fp8=return_token_fp8,
     )
 
 
@@ -1428,7 +1430,8 @@ def _minimax_h3_attention_core_impl(
     subblock_sparse_query_block_mask: torch.Tensor | None = None,
     ring_active: bool = False,
     gate_compress: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_token_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Dynamic varlen attention and Ulysses/Ring collectives.
 
     This is the narrow BCG break point: projections, normalization, RoPE,
@@ -1464,6 +1467,7 @@ def _minimax_h3_attention_core_impl(
             ulysses_active=ulysses_active,
             ring_active=ring_active,
             query_block_mask=subblock_sparse_query_block_mask,
+            return_token_fp8=return_token_fp8,
         )
         if out is not None:
             return out
@@ -2079,6 +2083,11 @@ class MiniMaxH3Attention(nn.Module):
             subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
             ulysses_active=ulysses_active,
             ring_active=ring_active,
+            return_token_fp8=(
+                project_out
+                and not _accepts_mxfp8_input(self.out_proj)
+                and _accepts_token_fp8_input(self.out_proj)
+            ),
         )
         if not project_out:
             return out
@@ -2099,8 +2108,9 @@ class MiniMaxH3Attention(nn.Module):
         subblock_sparse_query_block_mask: torch.Tensor | None,
         ulysses_active: bool,
         ring_active: bool,
-    ) -> torch.Tensor:
-        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
+        return_token_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim] or (fp8, scales)."""
         total = x.shape[0]
         if rope_cache is None:
             q, k = _apply_qk_norm(
@@ -2123,9 +2133,14 @@ class MiniMaxH3Attention(nn.Module):
                         cu_seqlens_host=cu_seqlens_host,
                         max_seqlen=max_seqlen,
                         subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                        return_token_fp8=return_token_fp8,
                     )
                     if out is not None:
-                        return out.reshape(total, self.num_heads * self.head_dim)
+                        return (
+                            out
+                            if isinstance(out, tuple)
+                            else out.reshape(total, self.num_heads * self.head_dim)
+                        )
                     out = _minimax_h3_qknorm_rope_pipelined_attention(
                         self,
                         q,
@@ -2194,8 +2209,14 @@ class MiniMaxH3Attention(nn.Module):
             else:
                 out = _minimax_h3_attention_core_bcg(self, q, k, v, **core_kwargs)
         else:
-            out = _minimax_h3_attention_core_impl(self, q, k, v, **core_kwargs)
-        return out.reshape(total, self.num_heads * self.head_dim)
+            out = _minimax_h3_attention_core_impl(
+                self, q, k, v, **core_kwargs, return_token_fp8=return_token_fp8
+            )
+        return (
+            out
+            if isinstance(out, tuple)
+            else out.reshape(total, self.num_heads * self.head_dim)
+        )
 
     _attend_eager = torch.compiler.disable(_attend)
 

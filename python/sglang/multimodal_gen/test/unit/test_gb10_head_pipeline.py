@@ -422,3 +422,147 @@ def test_qknorm_rope_sage_pack_eligibility_and_chunk_count():
     cs = torch.ones((64, 96), dtype=torch.bfloat16)
     pos = torch.arange(64, dtype=torch.int64)
     assert not can_use_qknorm_rope_sage_pack(q, q, q, w, w, cs, pos)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] != 12,
+    reason="requires SM12x CUDA",
+)
+def test_gather_final_band_quant_fp8_matches_peer_rows_and_per_token_quant():
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+        qknorm_rope_sage_pack_module,
+    )
+    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline_kernels import (
+        PeerRows,
+    )
+
+    mod = qknorm_rope_sage_pack_module()
+    shard, heads, world = 4728, 56, 8
+    local_heads = heads // world
+    final_band = local_heads - 1
+    g = torch.Generator(device="cuda").manual_seed(2026)
+
+    for own_rank in (0, 3, 7):
+        out = torch.randn((shard, heads, 128), device="cuda", dtype=torch.bfloat16, generator=g) * 2.5
+        out[0].zero_()
+        out[1, 0, 0] = 512.0
+        recv_band = torch.randn((world, shard * 128), device="cuda", dtype=torch.bfloat16, generator=g) * 2.5
+        recv_band[:, :128].zero_()
+
+        ref_out = out.clone()
+        PeerRows(
+            recv_band.view(torch.int32),
+            ref_out.view(shard, -1).view(torch.int32),
+            shard,
+            64,
+            final_band * 64,
+            local_heads * 64,
+            own_rank,
+        ).submit()
+        ref_q, ref_s = sglang_per_token_quant_fp8(ref_out.reshape(shard, heads * 128))
+
+        fus_q = torch.empty((shard, heads * 128), device="cuda", dtype=torch.float8_e4m3fn)
+        fus_s = torch.empty((shard, 1), device="cuda", dtype=torch.float32)
+        mod.gather_final_band_quant_fp8(
+            out, recv_band, fus_q.view(torch.uint8), fus_s, own_rank, world
+        )
+        assert torch.equal(ref_q.view(torch.uint8), fus_q.view(torch.uint8))
+        assert torch.equal(ref_s, fus_s)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability()[0] != 12,
+    reason="requires SM12x CUDA",
+)
+def test_wire_to_cake_pool_matches_triton_bit_exact_including_partial_cells():
+    import triton
+
+    from sglang.kernels.ops.diffusion.rope.qknorm_rope_sage_pack_jit import (
+        qknorm_rope_sage_pack_module,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.cake_prepost_kernels import (
+        _pool_prequantized,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.gb10_head_pipeline_kernels import (
+        CakeOperands,
+    )
+
+    mod = qknorm_rope_sage_pack_module()
+    pool_scale = (128**-0.5) * 1.4426950408889634
+    g = torch.Generator(device="cuda").manual_seed(4103)
+
+    # Includes 8-node H3, padded Q-scale slots (shard=4736, used=37820), and 7-token partial cell (used=4103).
+    for shard, world, used, rank in (
+        (4728, 8, 37820, 0),
+        (4728, 8, 37820, 7),
+        (4736, 8, 37820, 3),
+        (1026, 4, 4103, 3),
+    ):
+        chunk_bytes = ghp.band_chunk_bytes(shard, 1, 128)
+        wire = torch.randint(0, 256, (world, chunk_bytes), device="cuda", dtype=torch.uint8, generator=g)
+        own = torch.randint(0, 256, (world, chunk_bytes), device="cuda", dtype=torch.uint8, generator=g)
+        main = shard * 128
+        qs_off = 3 * main
+        q_slots = (shard + 62) // 32
+        k_slots = (shard + 126) // 64
+        ks_off = qs_off + q_slots * 4
+        for buf in (wire, own):
+            buf[:, qs_off:ks_off].view(torch.float32).copy_(
+                torch.rand((world, q_slots), device="cuda", generator=g) * 0.2 + 0.01
+            )
+            buf[:, ks_off : ks_off + k_slots * 4].view(torch.float32).copy_(
+                torch.rand((world, k_slots), device="cuda", generator=g) * 0.2 + 0.01
+            )
+        if used == 4103:
+            # Plant adversarial 7-token partial cell where IEEE div vs div.full.f32 differs.
+            own[3, ks_off : ks_off + k_slots * 4].view(torch.float32).fill_(3.0 / 128.0)
+            k_view = own[3, main : 2 * main].view(torch.int8).view(shard, 128)
+            k_view[shard - 8 : shard - 2, 0] = 122
+            k_view[shard - 2, 0] = 73
+            k_view[shard - 8 : shard - 2, 1] = 124
+            k_view[shard - 2, 1] = 75
+
+        ref_cake = CakeOperands(world, shard, 1, used, torch.device("cuda"))
+        rq, rk, rv, rqs, rks = ref_cake.fill(wire, own, rank)
+        blocks = triton.cdiv(used, 64)
+        nq = blocks * 4
+        rpq = torch.empty((1, nq, 128), device="cuda", dtype=torch.bfloat16)
+        rpk = torch.empty_like(rpq)
+        qp, kp = rq.permute(0, 2, 1, 3), rk.permute(0, 2, 1, 3)
+        _pool_prequantized[(nq, 1)](
+            qp, kp, rks, rpq, rpk,
+            *qp.stride()[:3], *kp.stride()[:3], *rks.stride()[:2],
+            used, 1, nq, nq, 16, 16, pool_scale, num_warps=1,
+        )
+
+        fus_cake = CakeOperands(world, shard, 1, used, torch.device("cuda"))
+        fpq = torch.empty_like(rpq)
+        fpk = torch.empty_like(rpk)
+        mod.wire_to_cake_pool(
+            wire, own,
+            fus_cake.q.view(torch.uint8), fus_cake.k.view(torch.uint8), fus_cake.v.view(torch.uint8),
+            fus_cake.q_scale, fus_cake.k_scale, fpq, fpk,
+            shard, used, rank, pool_scale,
+        )
+        assert torch.equal(rq, fus_cake.q)
+        assert torch.equal(rk, fus_cake.k)
+        assert torch.equal(rv.view(torch.uint8), fus_cake.v.view(torch.uint8))
+        assert torch.equal(rqs, fus_cake.q_scale)
+        assert torch.equal(rks, fus_cake.k_scale)
+        assert torch.equal(rpq, fpq)
+        assert torch.equal(rpk, fpk)
+
+        fus_dense = CakeOperands(world, shard, 1, used, torch.device("cuda"))
+        mod.wire_to_cake(
+            wire, own,
+            fus_dense.q.view(torch.uint8), fus_dense.k.view(torch.uint8), fus_dense.v.view(torch.uint8),
+            fus_dense.q_scale, fus_dense.k_scale, shard, used, rank,
+        )
+        assert torch.equal(rq, fus_dense.q) and torch.equal(rk, fus_dense.k)
+        assert torch.equal(rv.view(torch.uint8), fus_dense.v.view(torch.uint8))
+        assert torch.equal(rqs, fus_dense.q_scale) and torch.equal(rks, fus_dense.k_scale)

@@ -548,10 +548,10 @@ class Fp8LinearMethod(LinearMethodBase):
         # Only the default branch of ``apply`` quantizes the activation per
         # token itself (apply_fp8_linear's dynamic path, no static input scale).
         return not (
-            getattr(self, "use_gfx1250_triton_fp8", False)
+            self.block_quant
+            or getattr(self, "use_gfx1250_triton_fp8", False)
             or self.per_channel_serialized
             or self.use_marlin
-            or self.block_quant
         ) and getattr(layer, "input_scale", None) is None
 
     def apply(

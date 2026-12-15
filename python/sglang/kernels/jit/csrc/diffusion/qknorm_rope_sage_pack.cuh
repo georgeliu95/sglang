@@ -851,6 +851,283 @@ __global__ void quant_v_fp8_pack_band_kernel(const QuantKVBandParams __grid_cons
   PDLTriggerSecondary<kUsePDL>();
 }
 
+// ============================================================================
+// Kernel 5: Single-pass final-band gather + per-token FP8 quant for out_proj
+// ============================================================================
+
+struct GatherFinalBandQuantFP8Params {
+  const uint8_t* __restrict__ output;
+  const uint8_t* __restrict__ recv_final_band;
+  uint8_t* __restrict__ output_q;
+  float* __restrict__ output_s;
+  uint64_t recv_peer_stride_bytes;
+  uint32_t shard;
+  uint32_t num_heads;
+  uint32_t local_heads;
+  uint32_t own_rank;
+};
+
+template <bool kUsePDL>
+__global__ void gather_final_band_quant_fp8_kernel(
+    const GatherFinalBandQuantFP8Params __grid_constant__ p) {
+  using namespace device;
+  constexpr uint32_t kThreads = 256;
+  constexpr uint32_t kMaxIters = 4;  // supports up to 64 heads (1024 16B vectors per row)
+  constexpr float kFp8Max = 448.0f;
+
+  const uint32_t t = blockIdx.x;
+  const uint32_t hidden_dim = p.num_heads * kHeadDim;
+  const uint32_t num_vecs = p.num_heads * kRowLanes;
+  const uint32_t final_band = p.local_heads - 1u;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  StorageBF16 reg[kMaxIters];
+  float max_val = 0.0f;
+  const uint8_t* out_row = p.output + static_cast<uint64_t>(t) * hidden_dim * sizeof(bf16_t);
+
+#pragma unroll
+  for (uint32_t it = 0; it < kMaxIters; ++it) {
+    const uint32_t idx = it * kThreads + threadIdx.x;
+    if (idx < num_vecs) {
+      const uint32_t head = idx >> 4;
+      const uint32_t vec_in_head = idx & 15u;
+      const uint32_t peer = head / p.local_heads;
+      const uint32_t band = head - peer * p.local_heads;
+      StorageBF16 v;
+      if (band == final_band && peer != p.own_rank) {
+        const uint8_t* src = p.recv_final_band +
+                             static_cast<uint64_t>(peer) * p.recv_peer_stride_bytes +
+                             static_cast<uint64_t>(t) * kHeadDim * sizeof(bf16_t);
+        v = load_as<StorageBF16>(src, vec_in_head);
+      } else {
+        v = load_as<StorageBF16>(out_row, idx);
+      }
+      reg[it] = v;
+#pragma unroll
+      for (uint32_t j = 0; j < kElems / 2; ++j) {
+        const auto f = cast<fp32x2_t>(v[j]);
+        max_val = fmaxf(max_val, fmaxf(fabsf(f.x), fabsf(f.y)));
+      }
+    }
+  }
+
+  const float row_max = block_reduce_max<kThreads>(max_val);
+  const float scale = row_max / kFp8Max;
+  if (threadIdx.x == 0) {
+    p.output_s[t] = scale;
+  }
+  const float scale_inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
+  uint8_t* dst_row = p.output_q + static_cast<uint64_t>(t) * hidden_dim;
+
+#pragma unroll
+  for (uint32_t it = 0; it < kMaxIters; ++it) {
+    const uint32_t idx = it * kThreads + threadIdx.x;
+    if (idx < num_vecs) {
+      float xf[kElems];
+#pragma unroll
+      for (uint32_t j = 0; j < kElems / 2; ++j) {
+        const auto f = cast<fp32x2_t>(reg[it][j]);
+        xf[2 * j] = fmaxf(fminf(f.x * scale_inv, kFp8Max), -kFp8Max);
+        xf[2 * j + 1] = fmaxf(fminf(f.y * scale_inv, kFp8Max), -kFp8Max);
+      }
+      alignas(8) uint32_t out_fp8[2];
+      floatx4_to_e4m3x4(out_fp8, xf, xf + 2);
+      floatx4_to_e4m3x4(out_fp8 + 1, xf + 4, xf + 6);
+      *reinterpret_cast<uint2*>(dst_row + static_cast<uint64_t>(idx) * kElems) =
+          *reinterpret_cast<const uint2*>(out_fp8);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+// ============================================================================
+// Kernel 6: 16B-vectorized wire_to_cake (+ fused wire_scales & optional 4x4 pool)
+// ============================================================================
+
+SGL_DEVICE float div_full_f32(float a, float b) {
+  float out;
+  asm("div.full.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+  return out;
+}
+
+struct WireToCakeParams {
+  const uint8_t* __restrict__ wire;
+  const uint8_t* __restrict__ own;
+  uint8_t* __restrict__ cq;
+  uint8_t* __restrict__ ck;
+  uint8_t* __restrict__ cv;
+  float* __restrict__ cqs;
+  float* __restrict__ cks;
+  bf16_t* __restrict__ pq;  // nullptr when !kPool
+  bf16_t* __restrict__ pk;  // nullptr when !kPool
+  uint64_t chunk_bytes;
+  uint64_t main_bytes;
+  uint64_t q_scale_offset;
+  uint64_t k_scale_offset;
+  uint32_t shard;
+  uint32_t used;
+  uint32_t logical;
+  uint32_t vs;
+  uint32_t qg;
+  uint32_t kg;
+  uint32_t rank;
+  float pool_scale;  // softmax_scale * log2(e)
+};
+
+SGL_DEVICE float load_q_scale_slot(const WireToCakeParams& p, uint32_t g_q) {
+  const uint32_t live_qg = (p.logical + kQGroup - 1u) / kQGroup;
+  if (g_q >= live_qg) {
+    return 0.0f;
+  }
+  const uint32_t owner = (g_q * kQGroup) / p.shard;
+  const uint32_t slot = g_q - (owner * p.shard) / kQGroup;
+  const uint8_t* base = (owner == p.rank ? p.own : p.wire) +
+                        static_cast<uint64_t>(owner) * p.chunk_bytes;
+  return reinterpret_cast<const float*>(base + p.q_scale_offset)[slot];
+}
+
+template <bool kPool, bool kUsePDL>
+__global__ void wire_to_cake_cuda_kernel(const WireToCakeParams __grid_constant__ p) {
+  using namespace device;
+  constexpr uint32_t kTile = 64;
+  const uint32_t block_id = blockIdx.x;
+  const uint32_t block_t0 = block_id * kTile;
+  const uint32_t t_in_block = threadIdx.x >> 3;  // 0..63
+  const uint32_t vec_d = threadIdx.x & 7u;       // 0..7
+  const uint32_t d_base = vec_d << 4;            // 0, 16, ..., 112
+  const uint32_t t = block_t0 + t_in_block;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  __shared__ alignas(16) uint8_t smem[kTile][kHeadDim];
+  __shared__ float s_ks;
+
+  // 1. Emit Q scales (2 per 64-token block + trailing padded slots) and K scale (1 per block).
+  if (threadIdx.x < 3u) {
+    if (threadIdx.x < 2u) {
+      const uint32_t g_q = block_id * 2u + threadIdx.x;
+      if (g_q < p.qg) {
+        p.cqs[g_q] = load_q_scale_slot(p, g_q);
+      }
+      if (block_id == gridDim.x - 1u && threadIdx.x == 0u) {
+        for (uint32_t g = gridDim.x * 2u; g < p.qg; ++g) {
+          p.cqs[g] = load_q_scale_slot(p, g);
+        }
+      }
+    } else {
+      const uint32_t g_k = block_id;
+      const uint32_t live_kg = (p.logical + kKGroup - 1u) / kKGroup;
+      float val = 0.0f;
+      if (g_k < live_kg) {
+        const uint32_t owner = (g_k * kKGroup) / p.shard;
+        const uint32_t slot = g_k - (owner * p.shard) / kKGroup;
+        const uint8_t* base = (owner == p.rank ? p.own : p.wire) +
+                              static_cast<uint64_t>(owner) * p.chunk_bytes;
+        val = reinterpret_cast<const float*>(base + p.k_scale_offset)[slot];
+      }
+      p.cks[g_k] = val;
+      s_ks = val;
+    }
+  }
+
+  // 2. Load Q and K (16B coalesced uint4) and store to cq/ck.
+  uint4 q_u4 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 k_u4 = make_uint4(0u, 0u, 0u, 0u);
+  if (t < p.used) {
+    const uint32_t src = t / p.shard;
+    const uint32_t local_t = t - src * p.shard;
+    const uint8_t* base = (src == p.rank ? p.own : p.wire) +
+                          static_cast<uint64_t>(src) * p.chunk_bytes +
+                          static_cast<uint64_t>(local_t) * kHeadDim + d_base;
+    q_u4 = *reinterpret_cast<const uint4*>(base);
+    k_u4 = *reinterpret_cast<const uint4*>(base + p.main_bytes);
+    const uint64_t out_off = static_cast<uint64_t>(t) * kHeadDim + d_base;
+    *reinterpret_cast<uint4*>(p.cq + out_off) = q_u4;
+    *reinterpret_cast<uint4*>(p.ck + out_off) = k_u4;
+  }
+
+  // 3. Load V with inverse 16-token Sage permutation, transpose through 8 KiB XOR-swizzled SMEM.
+  const uint32_t p16 = t & 15u;
+  const uint32_t vtoken =
+      (t & ~15u) + (((p16 >> 1) & 1u) << 3) + ((p16 >> 2) << 1) + (p16 & 1u);
+  uint4 v_u4 = make_uint4(0u, 0u, 0u, 0u);
+  if (vtoken < p.logical && t < p.vs) {
+    const uint32_t vsrc = vtoken / p.shard;
+    const uint32_t vlocal_t = vtoken - vsrc * p.shard;
+    const uint8_t* vbase = (vsrc == p.rank ? p.own : p.wire) +
+                           static_cast<uint64_t>(vsrc) * p.chunk_bytes + 2 * p.main_bytes +
+                           static_cast<uint64_t>(vlocal_t) * kHeadDim + d_base;
+    v_u4 = *reinterpret_cast<const uint4*>(vbase);
+  }
+  const uint32_t swz_col = (vec_d ^ (t_in_block & 7u)) << 4;
+  *reinterpret_cast<uint4*>(&smem[t_in_block][swz_col]) = v_u4;
+  __syncthreads();
+
+  // Transpose write to cv [D, VS]: 512 threads = 128 dims x 4 chunks of 16 tokens.
+  const uint32_t d_out = threadIdx.x >> 2;    // 0..127
+  const uint32_t t_chunk = threadIdx.x & 3u;  // 0..3
+  const uint32_t t_off = t_chunk << 4;        // 0, 16, 32, 48
+  if (block_t0 + t_off < p.vs) {
+    alignas(16) uint8_t packed[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint32_t row = t_off + i;
+      const uint32_t d_swz = d_out ^ ((row & 7u) << 4);
+      packed[i] = smem[row][d_swz];
+    }
+    const uint64_t cv_off = static_cast<uint64_t>(d_out) * p.vs + block_t0 + t_off;
+    *reinterpret_cast<uint4*>(p.cv + cv_off) = *reinterpret_cast<const uint4*>(packed);
+  }
+
+  // 4. Optional fused 4x4 pre-quantized pooling (n_q=4, n_k=4, subblock=16) for sparse routing.
+  if constexpr (kPool) {
+    const uint32_t cell_in_blk = threadIdx.x >> 7;  // 0..3
+    const uint32_t d_pool = threadIdx.x & 127u;     // 0..127
+    const uint32_t cell_t0 = block_t0 + cell_in_blk * 16u;
+    const uint32_t live_cnt = (cell_t0 < p.used) ? min(16u, p.used - cell_t0) : 0u;
+    const float denom = static_cast<float>(max(1u, live_cnt));
+    const uint64_t cell_idx = static_cast<uint64_t>(block_id) * 4u + cell_in_blk;
+
+    // Pool Q from registers -> SMEM using div.full.f32 to match Triton _pool_prequantized bit-for-bit.
+    __syncthreads();
+    *reinterpret_cast<uint4*>(&smem[t_in_block][swz_col]) = q_u4;
+    __syncthreads();
+    int32_t q_isum = 0;
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint32_t row = cell_in_blk * 16u + i;
+      const uint32_t d_swz = d_pool ^ ((row & 7u) << 4);
+      q_isum += static_cast<int32_t>(static_cast<int8_t>(smem[row][d_swz]));
+    }
+    p.pq[cell_idx * kHeadDim + d_pool] =
+        __float2bfloat16_rn(div_full_f32(static_cast<float>(q_isum), denom) * p.pool_scale);
+
+    // Pool K from registers -> SMEM (preserving both BF16 roundings and div.full.f32 of _pool_prequantized).
+    __syncthreads();
+    *reinterpret_cast<uint4*>(&smem[t_in_block][swz_col]) = k_u4;
+    __syncthreads();
+    const float ks_bf16 = __bfloat162float(__float2bfloat16_rn(s_ks));
+    float kv[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+      const uint32_t row = cell_in_blk * 16u + i;
+      const uint32_t d_swz = d_pool ^ ((row & 7u) << 4);
+      const float kf = static_cast<float>(static_cast<int8_t>(smem[row][d_swz]));
+      kv[i] = __bfloat162float(__float2bfloat16_rn(kf * ks_bf16));
+    }
+    const float s0 = (kv[0] + kv[1]) + (kv[2] + kv[3]);
+    const float s1 = (kv[4] + kv[5]) + (kv[6] + kv[7]);
+    const float s2 = (kv[8] + kv[9]) + (kv[10] + kv[11]);
+    const float s3 = (kv[12] + kv[13]) + (kv[14] + kv[15]);
+    const float k_sum = (s0 + s1) + (s2 + s3);
+    p.pk[cell_idx * kHeadDim + d_pool] = __float2bfloat16_rn(div_full_f32(k_sum, denom));
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 inline uint32_t q_slots_for(uint32_t shard) {
   return (shard + 2 * kQGroup - 2) / kQGroup;
 }
@@ -1222,6 +1499,226 @@ struct QKNormRopeSagePackOps {
     const uint32_t v_blocks = div_ceil(shard * kRowLanes, 256u);
     LaunchKernel(dim3(v_blocks, world_u), 256, dev)
         .enable_pdl(kUsePDL)(quant_v_fp8_pack_band_kernel<kUsePDL>, kv_params);
+  }
+
+  static void gather_final_band_quant_fp8(
+      const tvm::ffi::TensorView output,
+      const tvm::ffi::TensorView recv_final_band,
+      const tvm::ffi::TensorView output_q,
+      const tvm::ffi::TensorView output_s,
+      int64_t own_rank,
+      int64_t world) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    auto T = SymbolicSize{"shard"};
+    auto H = SymbolicSize{"heads"};
+    auto D = SymbolicSize{"dim"};
+    D.set_value(kHeadDim);
+    auto W = SymbolicSize{"world"};
+    auto S = SymbolicSize{"slot_bf16"};
+    auto HD = SymbolicSize{"hidden"};
+
+    TensorMatcher({T, H, D}).with_dtype<bf16_t>().with_device(device).verify(output);
+    TensorMatcher({W, S}).with_dtype<bf16_t>().with_device(device).verify(recv_final_band);
+    TensorMatcher({T, HD}).with_dtype<uint8_t>().with_device(device).verify(output_q);
+    TensorMatcher({T, 1}).with_dtype<float>().with_device(device).verify(output_s);
+
+    const int64_t shard_i64 = T.unwrap();
+    const int64_t num_heads_i64 = H.unwrap();
+    const int64_t hd_i64 = HD.unwrap();
+    const int64_t w_i64 = W.unwrap();
+    const int64_t slot_bf16_i64 = S.unwrap();
+    RuntimeCheck(world > 0 && world <= 64, "world must be in [1, 64]");
+    RuntimeCheck(own_rank >= 0 && own_rank < world, "own_rank out of range");
+    RuntimeCheck(shard_i64 > 0 && shard_i64 <= 0xffffffffll, "shard out of range");
+    RuntimeCheck(num_heads_i64 > 0 && num_heads_i64 <= 64 && num_heads_i64 % world == 0, "gather_final_band_quant_fp8 requires heads in [1, 64] divisible by world");
+    RuntimeCheck(hd_i64 == num_heads_i64 * static_cast<int64_t>(kHeadDim), "output_q width mismatch");
+    RuntimeCheck(w_i64 == world, "recv_final_band world mismatch");
+    RuntimeCheck(slot_bf16_i64 >= shard_i64 * static_cast<int64_t>(kHeadDim) && slot_bf16_i64 % static_cast<int64_t>(kElems) == 0, "recv_final_band slot misaligned or too small");
+    const uint32_t shard = static_cast<uint32_t>(shard_i64);
+    const uint32_t num_heads = static_cast<uint32_t>(num_heads_i64);
+    const uint32_t world_u = static_cast<uint32_t>(world);
+    RuntimeCheck(reinterpret_cast<uintptr_t>(output.data_ptr()) % 16u == 0u, "output must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(recv_final_band.data_ptr()) % 16u == 0u, "recv_final_band must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(output_q.data_ptr()) % 8u == 0u, "output_q must be 8-byte aligned");
+
+    const GatherFinalBandQuantFP8Params params{
+        .output = static_cast<const uint8_t*>(output.data_ptr()),
+        .recv_final_band = static_cast<const uint8_t*>(recv_final_band.data_ptr()),
+        .output_q = static_cast<uint8_t*>(output_q.data_ptr()),
+        .output_s = static_cast<float*>(output_s.data_ptr()),
+        .recv_peer_stride_bytes = static_cast<uint64_t>(S.unwrap()) * sizeof(bf16_t),
+        .shard = shard,
+        .num_heads = num_heads,
+        .local_heads = num_heads / world_u,
+        .own_rank = static_cast<uint32_t>(own_rank),
+    };
+    LaunchKernel(dim3(shard), 256, device.unwrap())
+        .enable_pdl(kUsePDL)(gather_final_band_quant_fp8_kernel<kUsePDL>, params);
+  }
+
+  static void wire_to_cake_impl(
+      const tvm::ffi::TensorView wire,
+      const tvm::ffi::TensorView own,
+      const tvm::ffi::TensorView cq,
+      const tvm::ffi::TensorView ck,
+      const tvm::ffi::TensorView cv,
+      const tvm::ffi::TensorView cqs,
+      const tvm::ffi::TensorView cks,
+      bf16_t* pq_ptr,
+      bf16_t* pk_ptr,
+      int64_t shard,
+      int64_t used,
+      int64_t rank,
+      float pool_scale,
+      bool run_pool) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    auto W = SymbolicSize{"world"};
+    auto CB = SymbolicSize{"chunk_bytes"};
+    TensorMatcher({W, CB}).with_dtype<uint8_t>().with_device(device).verify(wire).verify(own);
+
+    const int64_t world_i64 = W.unwrap();
+    const int64_t cb_i64 = CB.unwrap();
+    RuntimeCheck(world_i64 > 0 && world_i64 <= 64, "world out of range");
+    RuntimeCheck(rank >= 0 && rank < world_i64, "rank out of range");
+    RuntimeCheck(shard > 0 && shard <= 0x3fffffffll, "shard out of range");
+    const int64_t logical_i64 = world_i64 * shard;
+    RuntimeCheck(logical_i64 <= 0x7fffffffll, "logical sequence out of range");
+    RuntimeCheck(used > 0 && used <= logical_i64, "used out of range");
+
+    const uint32_t shard_u = static_cast<uint32_t>(shard);
+    const uint32_t used_u = static_cast<uint32_t>(used);
+    uint64_t main_bytes, q_scale_offset, k_scale_offset, expected_cb;
+    chunk_layout(shard_u, main_bytes, q_scale_offset, k_scale_offset, expected_cb);
+    RuntimeCheck(static_cast<uint64_t>(cb_i64) >= expected_cb && cb_i64 % 16 == 0, "wire chunk_bytes invalid");
+
+    const uint32_t vs = div_ceil(used_u, 64u) * 64u;
+    const uint32_t qg = div_ceil(used_u, 128u) * 4u;
+    const uint32_t kg = div_ceil(used_u, 64u);
+
+    auto One = SymbolicSize{"one"};
+    One.set_value(1);
+    auto U = SymbolicSize{"used"};
+    U.set_value(used);
+    auto D = SymbolicSize{"dim"};
+    D.set_value(kHeadDim);
+    auto VS = SymbolicSize{"vs"};
+    VS.set_value(vs);
+    auto QG = SymbolicSize{"qg"};
+    QG.set_value(qg);
+    auto KG = SymbolicSize{"kg"};
+    KG.set_value(kg);
+
+    TensorMatcher({One, One, U, D}).with_dtype<uint8_t>().with_device(device).verify(cq).verify(ck);
+    TensorMatcher({One, One, D, VS}).with_dtype<uint8_t>().with_device(device).verify(cv);
+    TensorMatcher({One, One, QG}).with_dtype<float>().with_device(device).verify(cqs);
+    TensorMatcher({One, One, KG}).with_dtype<float>().with_device(device).verify(cks);
+
+    const auto* wire_ptr = static_cast<const uint8_t*>(pointer::offset(wire.data_ptr(), wire.byte_offset()));
+    const auto* own_ptr = static_cast<const uint8_t*>(pointer::offset(own.data_ptr(), own.byte_offset()));
+    auto* cq_ptr = static_cast<uint8_t*>(pointer::offset(cq.data_ptr(), cq.byte_offset()));
+    auto* ck_ptr = static_cast<uint8_t*>(pointer::offset(ck.data_ptr(), ck.byte_offset()));
+    auto* cv_ptr = static_cast<uint8_t*>(pointer::offset(cv.data_ptr(), cv.byte_offset()));
+    auto* cqs_ptr = static_cast<float*>(pointer::offset(cqs.data_ptr(), cqs.byte_offset()));
+    auto* cks_ptr = static_cast<float*>(pointer::offset(cks.data_ptr(), cks.byte_offset()));
+
+    RuntimeCheck(reinterpret_cast<uintptr_t>(wire_ptr) % 16u == 0u, "wire must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(own_ptr) % 16u == 0u, "own must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(cq_ptr) % 16u == 0u, "cq must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(ck_ptr) % 16u == 0u, "ck must be 16-byte aligned");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(cv_ptr) % 16u == 0u, "cv must be 16-byte aligned");
+
+    const WireToCakeParams params{
+        .wire = wire_ptr,
+        .own = own_ptr,
+        .cq = cq_ptr,
+        .ck = ck_ptr,
+        .cv = cv_ptr,
+        .cqs = cqs_ptr,
+        .cks = cks_ptr,
+        .pq = pq_ptr,
+        .pk = pk_ptr,
+        .chunk_bytes = static_cast<uint64_t>(cb_i64),
+        .main_bytes = main_bytes,
+        .q_scale_offset = q_scale_offset,
+        .k_scale_offset = k_scale_offset,
+        .shard = shard_u,
+        .used = used_u,
+        .logical = static_cast<uint32_t>(logical_i64),
+        .vs = vs,
+        .qg = qg,
+        .kg = kg,
+        .rank = static_cast<uint32_t>(rank),
+        .pool_scale = pool_scale,
+    };
+    if (run_pool) {
+      LaunchKernel(dim3(kg), 512, device.unwrap())
+          .enable_pdl(kUsePDL)(wire_to_cake_cuda_kernel<true, kUsePDL>, params);
+    } else {
+      LaunchKernel(dim3(kg), 512, device.unwrap())
+          .enable_pdl(kUsePDL)(wire_to_cake_cuda_kernel<false, kUsePDL>, params);
+    }
+  }
+
+  static void wire_to_cake(
+      const tvm::ffi::TensorView wire,
+      const tvm::ffi::TensorView own,
+      const tvm::ffi::TensorView cq,
+      const tvm::ffi::TensorView ck,
+      const tvm::ffi::TensorView cv,
+      const tvm::ffi::TensorView cqs,
+      const tvm::ffi::TensorView cks,
+      int64_t shard,
+      int64_t used,
+      int64_t rank) {
+    wire_to_cake_impl(wire, own, cq, ck, cv, cqs, cks, nullptr, nullptr, shard, used, rank, 0.0f, false);
+  }
+
+  static void wire_to_cake_pool(
+      const tvm::ffi::TensorView wire,
+      const tvm::ffi::TensorView own,
+      const tvm::ffi::TensorView cq,
+      const tvm::ffi::TensorView ck,
+      const tvm::ffi::TensorView cv,
+      const tvm::ffi::TensorView cqs,
+      const tvm::ffi::TensorView cks,
+      const tvm::ffi::TensorView pq,
+      const tvm::ffi::TensorView pk,
+      int64_t shard,
+      int64_t used,
+      int64_t rank,
+      float pool_scale) {
+    using namespace host;
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    device.verify(wire.device());
+    RuntimeCheck(used > 0 && used <= 0x7fffffffll, "used out of range");
+    const uint32_t kg = div_ceil(static_cast<uint32_t>(used), 64u);
+    auto One = SymbolicSize{"one"};
+    One.set_value(1);
+    auto Cells = SymbolicSize{"cells"};
+    Cells.set_value(static_cast<int64_t>(kg) * 4);
+    auto D = SymbolicSize{"dim"};
+    D.set_value(kHeadDim);
+    TensorMatcher({One, Cells, D}).with_dtype<bf16_t>().with_device(device).verify(pq).verify(pk);
+    wire_to_cake_impl(
+        wire,
+        own,
+        cq,
+        ck,
+        cv,
+        cqs,
+        cks,
+        static_cast<bf16_t*>(pointer::offset(pq.data_ptr(), pq.byte_offset())),
+        static_cast<bf16_t*>(pointer::offset(pk.data_ptr(), pk.byte_offset())),
+        shard,
+        used,
+        rank,
+        pool_scale,
+        true);
   }
 };
 

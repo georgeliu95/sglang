@@ -395,18 +395,99 @@ class PreparedHeadPipeline:
         mask: torch.Tensor | None,
         routed: bool,
         softmax_scale: float,
+        cuda_mod=None,
     ) -> tuple:
+        import math
+
         from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.cake_prepost_kernels import (
             mixed_row_indices,
             route_prequantized,
         )
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.kernels import (
+            fused_scores,
+            fused_topk,
+        )
 
         blocks = -(-self.used // 64)
-        cq, ck, cv, cqs, cks = self.cake[g].fill(
-            self.recv_band[g], self.send_band[g], self.rank
-        )
+        cake = self.cake[g]
         sizes = self._block_sizes
         counts = None
+        if cuda_mod is not None and cake.count == 1:
+            if routed and schedule.n_q == 4 and schedule.n_k == 4:
+                nq = blocks * 4
+                pq = torch.empty(
+                    (1, nq, self.dim), device=self.device, dtype=torch.bfloat16
+                )
+                pk = torch.empty_like(pq)
+                cuda_mod.wire_to_cake_pool(
+                    self.recv_band[g],
+                    self.send_band[g],
+                    cake.q.view(torch.uint8),
+                    cake.k.view(torch.uint8),
+                    cake.v.view(torch.uint8),
+                    cake.q_scale,
+                    cake.k_scale,
+                    pq,
+                    pk,
+                    self.shard,
+                    self.used,
+                    self.rank,
+                    softmax_scale * 1.4426950408889634,
+                )
+                cq, ck, cv, cqs, cks = (
+                    cake.q,
+                    cake.k,
+                    cake.v,
+                    cake.q_scale,
+                    cake.k_scale,
+                )
+                scores = torch.empty(
+                    (1, blocks, blocks), device=self.device, dtype=torch.float32
+                )
+                n_valid = -(-self.used // 16)
+                fused_scores(
+                    pq,
+                    pk,
+                    scores,
+                    n_k=4,
+                    n_valid=n_valid,
+                    n_q=4,
+                    m_valid=n_valid,
+                )
+                topk = min(
+                    blocks,
+                    -(-max(1, math.ceil((1 - schedule.sparsity) * blocks)) // 8) * 8,
+                )
+                index = fused_topk(scores.reshape(-1, blocks), topk).view(
+                    1, 1, blocks, topk
+                )
+                if mask is not None:
+                    index, counts = mixed_row_indices(index, mask, blocks)
+                    topk = blocks
+                return (cq, ck, cv, cqs, cks, index, topk, sizes, counts)
+            cuda_mod.wire_to_cake(
+                self.recv_band[g],
+                self.send_band[g],
+                cake.q.view(torch.uint8),
+                cake.k.view(torch.uint8),
+                cake.v.view(torch.uint8),
+                cake.q_scale,
+                cake.k_scale,
+                self.shard,
+                self.used,
+                self.rank,
+            )
+            cq, ck, cv, cqs, cks = (
+                cake.q,
+                cake.k,
+                cake.v,
+                cake.q_scale,
+                cake.k_scale,
+            )
+        else:
+            cq, ck, cv, cqs, cks = cake.fill(
+                self.recv_band[g], self.send_band[g], self.rank
+            )
         if routed:
             index, topk = route_prequantized(
                 cq.permute(0, 2, 1, 3),
@@ -465,7 +546,8 @@ class PreparedHeadPipeline:
         schedule=None,
         routed: bool | None = None,
         qknorm_rope: QKNormRopeSpec | None = None,
-    ) -> torch.Tensor:
+        return_token_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         from spark_rdma.integration import RowCopyBatch
 
         if schedule is None:
@@ -489,6 +571,35 @@ class PreparedHeadPipeline:
             qknorm_rope.positions,
         ):
             fused_mod = try_qknorm_rope_sage_pack_module()
+        out_quant_mod = None
+        if (
+            return_token_fp8
+            and torch.version.hip is None
+            and not torch.compiler.is_compiling()
+            and self.heads <= 64
+            and self.dim == 128
+            and q.dtype == torch.bfloat16
+        ):
+            out_quant_mod = (
+                fused_mod
+                if fused_mod is not None
+                else try_qknorm_rope_sage_pack_module()
+            )
+        cuda_band_mod = (
+            fused_mod
+            if fused_mod is not None
+            else (
+                out_quant_mod
+                if out_quant_mod is not None
+                else (
+                    try_qknorm_rope_sage_pack_module()
+                    if torch.version.hip is None
+                    and not torch.compiler.is_compiling()
+                    and q.dtype == torch.bfloat16
+                    else None
+                )
+            )
+        )
 
         caller = torch.cuda.current_stream()
         comm = self.comm_stream
@@ -622,6 +733,19 @@ class PreparedHeadPipeline:
                 (self.shard, self.heads, self.dim), device=q.device, dtype=q.dtype
             )
             output.record_stream(arrive_stream)
+            output_q: torch.Tensor | None = None
+            output_s: torch.Tensor | None = None
+            if out_quant_mod is not None:
+                output_q = torch.empty(
+                    (self.shard, self.heads * self.dim),
+                    device=q.device,
+                    dtype=torch.float8_e4m3fn,
+                )
+                output_s = torch.empty(
+                    (self.shard, 1), device=q.device, dtype=torch.float32
+                )
+                output_q.record_stream(arrive_stream)
+                output_s.record_stream(arrive_stream)
             if self.attn_stream is not None:
                 output.record_stream(self.attn_stream)
                 v_scale_global.record_stream(self.attn_stream)
@@ -641,7 +765,9 @@ class PreparedHeadPipeline:
                 )
                 with torch.cuda.stream(attend_on):
                     deps.wait(("ready", g), attend_on, ready_tokens[g])
-                    band = self._prepare_band(g, schedule, mask, routed, softmax_scale)
+                    band = self._prepare_band(
+                        g, schedule, mask, routed, softmax_scale, cuda_mod=cuda_band_mod
+                    )
                     vs = v_scale_global[:, start : start + count].contiguous()
                     attn = self._attend(band, vs, softmax_scale)
                     del band
@@ -669,15 +795,26 @@ class PreparedHeadPipeline:
                     if g == len(self.bands) - 1:
                         for peer in self.mesh.arrival_order:
                             self._wait_output_peer(peer, g, arrive_stream)
-                        PeerRows(
-                            self.recv_out_band[g],
-                            output_i32,
-                            self.shard,
-                            width_words,
-                            head_start * (self.dim // 2),
-                            self.local_heads * (self.dim // 2),
-                            self.rank,
-                        ).submit()
+                        if out_quant_mod is not None:
+                            assert output_q is not None and output_s is not None
+                            out_quant_mod.gather_final_band_quant_fp8(
+                                output,
+                                self.recv_out_band[g].view(torch.bfloat16),
+                                output_q.view(torch.uint8),
+                                output_s,
+                                self.rank,
+                                self.world,
+                            )
+                        else:
+                            PeerRows(
+                                self.recv_out_band[g],
+                                output_i32,
+                                self.shard,
+                                width_words,
+                                head_start * (self.dim // 2),
+                                self.local_heads * (self.dim // 2),
+                                self.rank,
+                            ).submit()
                     else:
                         for peer in self.mesh.arrival_order:
                             self._wait_output_peer(peer, g, arrive_stream)
@@ -712,6 +849,8 @@ class PreparedHeadPipeline:
             for name, stream in joins:
                 deps.link(("join", name), stream, caller)
             self.mesh.check()
+            if output_q is not None and output_s is not None:
+                return (output_q, output_s)
             return output
         except BaseException:
             # Propagate any rank-local kernel/submission failure to peers so they do not wait forever.
@@ -772,7 +911,8 @@ def forward(
     schedule=None,
     routed: bool | None = None,
     qknorm_rope: QKNormRopeSpec | None = None,
-) -> torch.Tensor:
+    return_token_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     global _active
     from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
 
@@ -790,6 +930,7 @@ def forward(
             schedule=schedule,
             routed=routed,
             qknorm_rope=qknorm_rope,
+            return_token_fp8=return_token_fp8,
         )
     except BaseException:
         if _active is inst:
