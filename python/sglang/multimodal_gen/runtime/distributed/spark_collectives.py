@@ -206,6 +206,32 @@ def spark_mesh(group: dist.ProcessGroup, block: int, op: str = "all_to_all"):
         return mesh
 
 
+def small_all_gather_mesh(coordinator: GroupCoordinator, per_rank: int):
+    """A dedicated float32 all-gather MeshExchange for host-visible control values
+    (MiniMax-H3 Cache-DiT early decision on its side stream), sharing the meshes'
+    progress group and isolated from main-stream spark_mesh keys."""
+    if per_rank <= 0:
+        raise ValueError(f"small_all_gather_mesh needs per_rank > 0, got {per_rank}")
+    ranks, world = _setup(coordinator.cpu_group)
+    nbytes = int(per_rank) * 4
+    key = (ranks, nbytes, "all_gather_control")
+    with _lock:
+        mesh = _meshes.get(key)
+        if mesh is None:
+            library = _library()
+            from spark_rdma.mesh import port_span
+
+            mesh = library.MeshExchange(
+                coordinator.cpu_group,
+                nbytes,
+                op="all_gather",
+                base_port=_take_ports(port_span(world)),
+                progress_group=_MESH_PROGRESS_GROUP,
+            )
+            _meshes[key] = mesh
+        return mesh
+
+
 class SparkUlyssesCollectives:
     """FlashInfer UlyssesCommunicator's device collectives over spark_rdma meshes
     (its UlyssesCollectives carrier): the Sage statistics gather and payload

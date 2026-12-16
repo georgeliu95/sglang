@@ -128,6 +128,9 @@ def slot_specs(
     ] * groups
     specs += [(out_bytes, "all_to_all")] * groups
     specs.append((stats_bytes, "all_gather"))
+    # 2-float32 control all-gather slot (e.g. Cache-DiT early residual-diff decision),
+    # sharing the pipeline's existing QPs and single efficiency-core progress thread.
+    specs.append((8, "all_gather"))
     return specs
 
 
@@ -335,6 +338,7 @@ class PreparedHeadPipeline:
             peer: self.mesh.recv_peer(self.stats_slot, peer).view(torch.float32)
             for peer in self.mesh.arrival_order
         }
+        self.control_slot = self.stats_slot + 1
         self.band_order = torch.tensor(
             band_order(self.local_heads, self.world), device=device
         )
@@ -1318,8 +1322,45 @@ _active: PreparedHeadPipeline | None = None
 _pending_timing_every: int | None = None
 
 
+class _SlottedControlCarrier:
+    """Thin view of PreparedHeadPipeline's 8-byte all_gather slot for async D2H control exchanges."""
+
+    __slots__ = ("_mesh", "_slot", "rank")
+
+    def __init__(self, mesh, slot: int, rank: int) -> None:
+        self._mesh = mesh
+        self._slot = slot
+        self.rank = rank
+
+    def send(self) -> torch.Tensor:
+        return self._mesh.send_slot(self._slot)
+
+    def recv(self) -> torch.Tensor:
+        return self._mesh.recv_slot(self._slot)
+
+    def post(self, stream: torch.cuda.Stream) -> None:
+        self._mesh.post(self._slot, stream)
+
+    def wait(self, stream: torch.cuda.Stream) -> None:
+        self._mesh.wait(self._slot, stream)
+
+    def check(self) -> None:
+        self._mesh.check()
+
+    def fail(self) -> None:
+        self._mesh.fail()
+
+
 def active_pipeline() -> PreparedHeadPipeline | None:
     return _active if (_active is not None and _active._release.alive) else None
+
+
+def active_control_mesh(ranks: tuple[int, ...]) -> _SlottedControlCarrier | None:
+    """Return the active PreparedHeadPipeline's 2-float control slot when it spans `ranks`."""
+    inst = active_pipeline()
+    if inst is None or tuple(dist.get_process_group_ranks(inst.group)) != ranks:
+        return None
+    return _SlottedControlCarrier(inst.mesh, inst.control_slot, inst.rank)
 
 
 def begin_request_timing(*, sample_every: int = 4) -> None:

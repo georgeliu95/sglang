@@ -36,7 +36,9 @@ only fa / torch_sdpa / sage_attn_3. Pair it with
 from __future__ import annotations
 
 import functools
+import os
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -262,6 +264,78 @@ def _load_sm120_sage_ops():
     return quantize_sage_qkv_sm120, bsa_attn_sm120_blk64_sage_fwd
 
 
+def _quantize_sage_kv_with_stats(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_sum: torch.Tensor,
+    v_amax: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Quantize BHSD K/V using precomputed K column sums and V abs-max [1, H, D]."""
+    import triton
+
+    quantize_qkv = _load_sm120_sage_ops()[0]
+    module = sys.modules.get(quantize_qkv.__module__)
+    if module is None or not hasattr(module, "_quantize_sage_kv_kernel"):
+        return None
+    batch, heads, seqlen_k, head_dim = k.shape
+    padded = (
+        triton.cdiv(seqlen_k, module.SAGE_K_BLOCK_SIZE) * module.SAGE_K_BLOCK_SIZE
+    )
+    blocks = padded // module.SAGE_K_BLOCK_SIZE
+    k_int8 = torch.empty(tuple(k.shape), dtype=torch.int8, device=k.device)
+    v_fp8 = torch.empty(
+        (batch, heads, head_dim, padded), dtype=torch.float8_e4m3fn, device=k.device
+    )
+    k_scale = torch.empty((batch, heads, blocks), dtype=torch.float32, device=k.device)
+    k_mean = (k_sum.float() / seqlen_k).to(torch.bfloat16).contiguous()
+    v_scale = (
+        v_amax.float().clamp_min(1.0e-7) / module.SAGE_V_SCALE_MAX
+    ).contiguous()
+    module._quantize_sage_kv_kernel[(blocks, heads, batch)](
+        k,
+        v,
+        k_mean,
+        v_scale,
+        k_int8,
+        v_fp8,
+        k_scale,
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        k_mean.stride(0),
+        k_mean.stride(1),
+        v_scale.stride(0),
+        v_scale.stride(1),
+        k_int8.stride(0),
+        k_int8.stride(1),
+        k_int8.stride(2),
+        v_fp8.stride(0),
+        v_fp8.stride(1),
+        v_fp8.stride(2),
+        k_scale.stride(0),
+        k_scale.stride(1),
+        seqlen_k,
+        batch,
+        HEAD_DIM=head_dim,
+        BLOCK_SIZE=module.SAGE_K_BLOCK_SIZE,
+        num_warps=8,
+    )
+    return k_int8, v_fp8, k_scale, v_scale
+
+
+def _is_local_sp1() -> bool:
+    """True when running without multi-rank sequence parallelism (SP=1)."""
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_sp_world_size,
+        model_parallel_is_initialized,
+    )
+
+    return not model_parallel_is_initialized() or get_sp_world_size() == 1
+
+
 def _sm120_sage_fp8_sparse_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -273,6 +347,16 @@ def _sm120_sage_fp8_sparse_attention(
 ) -> torch.Tensor:
     """Quantize BSHD views online and execute a Q64 x K64 CAKE Sage plan."""
     quantize, attention = _load_sm120_sage_ops()
+    if (
+        _is_local_sp1()
+        and os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+        and torch.cuda.get_device_capability(q.device) == (12, 1)
+    ):
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+            load_bsa_attn_sm120_blk64_sage_fwd,
+        )
+
+        attention = load_bsa_attn_sm120_blk64_sage_fwd()
     # The quantizer reads BHSD strides; only the head dimension must be
     # contiguous. Preserve packed QKV views instead of copying BF16 inputs.
     q_hnd, k_hnd, v_hnd = (x.transpose(1, 2) for x in (q, k, v))
@@ -610,6 +694,157 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
             and not self.causal
         )
 
+    def _sm120_cake_direct_ready(self, q: torch.Tensor, k: torch.Tensor) -> bool:
+        """One-GPU GB10 delivery direct CAKE Sage path (never alters multi-GPU Ulysses)."""
+        return (
+            _is_local_sp1()
+            and self.schedule.compute_mode == "sage_fp8"
+            and q.is_cuda
+            and q.shape[-3] == k.shape[-3]
+            and os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+            and torch.cuda.get_device_capability(q.device) == (12, 1)
+            and os.environ.get("SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST", "1") != "0"
+        )
+
+    def _gb10_cake_dense_ready(self, q: torch.Tensor, k: torch.Tensor) -> bool:
+        """One-GPU GB10 delivery runs CAKE dense Sage on warmup steps unless bf16 is requested."""
+        return (
+            self.layer_enabled
+            and self.schedule.dense_compute_mode != "bf16"
+            and self._sm120_cake_direct_ready(q, k)
+            and q.dtype == torch.bfloat16
+            and k.shape[-3] >= self.schedule.min_seq_len
+            and not self.causal
+        )
+
+    def _attend_sm120_cake_sage(
+        self,
+        *,
+        cq: torch.Tensor,
+        ck: torch.Tensor,
+        cv: torch.Tensor,
+        cqs: torch.Tensor,
+        cks: torch.Tensor,
+        v_scale: torch.Tensor,
+        sparse_query_block_mask: torch.Tensor | None,
+        out: torch.Tensor | None,
+        out_e4m3: tuple[torch.Tensor, int] | None = None,
+    ) -> None:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.cake_prepost_kernels import (
+            mixed_row_indices,
+            route_prequantized,
+            write_cake_output,
+        )
+        from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+            load_bsa_attn_sm120_blk64_sage_fwd,
+        )
+
+        batch, heads, seq_len, _ = cq.shape
+        num_blocks = -(-seq_len // SUBBLOCK_SPARSE_BLOCK_SIZE)
+        block_sizes = _cached_block_sizes(seq_len, cq.device)
+        block_counts = None
+        if self._step_enabled():
+            index, topk = route_prequantized(
+                cq.permute(0, 2, 1, 3),
+                ck.permute(0, 2, 1, 3),
+                cks,
+                seq_len,
+                self.schedule.n_q,
+                self.schedule.n_k,
+                self.schedule.sparsity,
+                self.softmax_scale,
+            )
+            if sparse_query_block_mask is not None:
+                index, block_counts = mixed_row_indices(
+                    index, sparse_query_block_mask, num_blocks
+                )
+                topk = num_blocks
+        else:
+            index = (
+                torch.arange(num_blocks, device=cq.device, dtype=torch.int32)
+                .view(1, 1, 1, num_blocks)
+                .expand(batch, heads, num_blocks, num_blocks)
+                .contiguous()
+            )
+            topk = num_blocks
+        kernel = load_bsa_attn_sm120_blk64_sage_fwd()
+        common = dict(
+            block_sizes=block_sizes,
+            q2k_block_nums=block_counts,
+            softmax_scale=self.softmax_scale,
+            uniform_block_count=block_counts is None,
+            contiguous_block_indices=False,
+            backend="cake",
+        )
+        if out_e4m3 is not None:
+            kernel(
+                cq,
+                ck,
+                cv,
+                cqs,
+                cks,
+                v_scale,
+                index,
+                topk,
+                out_e4m3=out_e4m3,
+                **common,
+            )
+            return
+        attn = kernel(
+            cq,
+            ck,
+            cv,
+            cqs,
+            cks,
+            v_scale,
+            index,
+            topk,
+            out=torch.empty_like(cq, dtype=torch.bfloat16),
+            **common,
+        )
+        assert out is not None
+        write_cake_output(attn, out, seq_len, seq_len)
+
+    def sparse_attention_e4m3(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        sparse_query_block_mask: torch.Tensor | None,
+        out_e4m3: tuple[torch.Tensor, int],
+        kv_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Direct one-GPU CAKE Sage path writing E4M3 rows via gb10_sage_cake_attn; returns V scales [1, H, 128]."""
+        quantize_qkv = _load_sm120_sage_ops()[0]
+        q_hnd, k_hnd, v_hnd = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        if kv_stats is not None:
+            module = sys.modules.get(quantize_qkv.__module__)
+            kv_packed = (
+                _quantize_sage_kv_with_stats(k_hnd, v_hnd, *kv_stats)
+                if module is not None and hasattr(module, "quantize_sage_q_sm120")
+                else None
+            )
+            if kv_packed is not None:
+                qi, qs = module.quantize_sage_q_sm120(q_hnd)
+                ki, vf, ks, vs = kv_packed
+            else:
+                qi, ki, vf, qs, ks, vs = quantize_qkv(q_hnd, k_hnd, v_hnd)
+        else:
+            qi, ki, vf, qs, ks, vs = quantize_qkv(q_hnd, k_hnd, v_hnd)
+        self._attend_sm120_cake_sage(
+            cq=qi,
+            ck=ki,
+            cv=vf,
+            cqs=qs,
+            cks=ks,
+            v_scale=vs,
+            sparse_query_block_mask=sparse_query_block_mask,
+            out=None,
+            out_e4m3=out_e4m3,
+        )
+        return vs
+
     def _sparse_attention(
         self,
         q: torch.Tensor,
@@ -617,17 +852,52 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
         v: torch.Tensor,
         *,
         sparse_query_block_mask: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        dense: bool = False,
     ) -> torch.Tensor:
-        """Q ``[1, Sq, H, 128]`` against K/V ``[1, Sk, H, 128]``."""
+        """Q ``[1, Sq, H, 128]`` against K/V ``[1, Sk, H, 128]``; written into ``out`` when given."""
         block_pairs = -(-q.shape[1] // SUBBLOCK_SPARSE_BLOCK_SIZE) * -(
             -k.shape[1] // SUBBLOCK_SPARSE_BLOCK_SIZE
         )
         heads_per_call = max(1, _MAX_ROUTED_BLOCK_PAIRS // block_pairs)
+        if self._sm120_cake_direct_ready(q, k) and q.shape[2] <= heads_per_call:
+            qi, ki, vf, qs, ks, vs = _load_sm120_sage_ops()[0](
+                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            )
+            target = (
+                out
+                if out is not None and out.is_contiguous()
+                else torch.empty(q.shape, dtype=q.dtype, device=q.device)
+            )
+            self._attend_sm120_cake_sage(
+                cq=qi,
+                ck=ki,
+                cv=vf,
+                cqs=qs,
+                cks=ks,
+                v_scale=vs,
+                sparse_query_block_mask=sparse_query_block_mask,
+                out=target,
+            )
+            if out is not None and target is not out:
+                out.copy_(target)
+            return out if out is not None else target
+        if dense:
+            result = self._dense_segment(q, k, v)
+            if out is None:
+                return result
+            out.copy_(result)
+            return out
         if q.shape[2] <= heads_per_call:
-            return self._sparse_attention_heads(
+            result = self._sparse_attention_heads(
                 q, k, v, sparse_query_block_mask=sparse_query_block_mask
             )
-        out = torch.empty_like(q)
+            if out is None:
+                return result
+            out.copy_(result)
+            return out
+        if out is None:
+            out = torch.empty_like(q)
         for start in range(0, q.shape[2], heads_per_call):
             heads = slice(start, start + heads_per_call)
             out[:, :, heads] = self._sparse_attention_heads(
@@ -769,7 +1039,11 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                 cu_seqlens_host=cu_seqlens_host,
             )
 
-        if cu_seqlens_host is None or not self._sparse_ready(query, key):
+        if cu_seqlens_host is None:
+            return all_dense()
+        sparse_ready = self._sparse_ready(query, key)
+        cake_dense = not sparse_ready and self._gb10_cake_dense_ready(query, key)
+        if not (sparse_ready or cake_dense):
             return all_dense()
 
         segments = [
@@ -784,6 +1058,12 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
         }
         if not sparse_segments:
             return all_dense()
+        if cake_dense:
+            heads = query.shape[1]
+            for start, stop in sparse_segments:
+                blocks = -(-(stop - start) // SUBBLOCK_SPARSE_BLOCK_SIZE)
+                if heads > max(1, _MAX_ROUTED_BLOCK_PAIRS // (blocks * blocks)):
+                    return all_dense()
 
         out = torch.empty_like(query)
         # cu_seqlens covers every packed row in practice; a caller that leaves
@@ -806,15 +1086,16 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                     if (start, stop) == segments[0]
                     else None
                 )
-                seg_out = self._sparse_attention(
+                self._sparse_attention(
                     q_seg,
                     k_seg,
                     v_seg,
                     sparse_query_block_mask=sparse_query_block_mask,
+                    out=out[start:stop].unsqueeze(0),
+                    dense=cake_dense,
                 )
             else:
-                seg_out = self._dense_segment(q_seg, k_seg, v_seg)
-            out[start:stop] = seg_out[0]
+                out[start:stop] = self._dense_segment(q_seg, k_seg, v_seg)[0]
         return out
 
     def _dense_segment(

@@ -7,12 +7,13 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 import math
 import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
@@ -696,6 +697,7 @@ def _gate_rmsnorm_token_fp8(
     indices: torch.Tensor,
     *,
     allow_inplace: bool,
+    prequant_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None:
     """_modulate_gate (BF16 table) + _modulate_rmsnorm_token_fp8(keep_bf16=False) in one kernel."""
     from sglang.kernels.ops.quantization.token_fp8_fused import (
@@ -725,6 +727,8 @@ def _gate_rmsnorm_token_fp8(
         indices,
         eps,
         out=residual if allow_inplace else None,
+        q_out=prequant_out[0] if prequant_out is not None else None,
+        s_out=prequant_out[1] if prequant_out is not None else None,
     )
     return x, (q, s)
 
@@ -1456,6 +1460,143 @@ def _minimax_h3_qknorm_rope_prepared_sage_attention(
     )
 
 
+# (cos_sin_cache, positions, c_ver, p_ver, cos [rows, 48], sin [rows, 48]) for 1-GPU QKV epilogue.
+_NORM_ROPE_TABLES: (
+    tuple[
+        torch.Tensor,
+        torch.Tensor,
+        int | None,
+        int | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]
+    | None
+) = None
+
+
+def _norm_rope_tables(
+    rope_cache: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP32 cos / sin [rows, 48] for the GB10 QKV norm+RoPE epilogue."""
+    global _NORM_ROPE_TABLES
+    cos_sin_cache, positions = rope_cache
+    c_ver = _tensor_version(cos_sin_cache)
+    p_ver = _tensor_version(positions)
+    cached = _NORM_ROPE_TABLES
+    if (
+        cached is None
+        or cached[0] is not cos_sin_cache
+        or cached[1] is not positions
+        or cached[2] != c_ver
+        or cached[3] != p_ver
+    ):
+        rows = cos_sin_cache.index_select(0, positions).float()
+        half = rows.shape[-1] // 2
+        cached = (
+            cos_sin_cache,
+            positions,
+            c_ver,
+            p_ver,
+            rows[:, :half].contiguous(),
+            rows[:, half:].contiguous(),
+        )
+        _NORM_ROPE_TABLES = cached
+    return cached[4], cached[5]
+
+
+class HeadScaledOperand(NamedTuple):
+    """out_proj input as E4M3 [tokens, heads * 128] with head_scale [heads, ceil(tokens / 512)] FP32."""
+
+    data: torch.Tensor
+    head_scale: torch.Tensor
+
+
+def _minimax_h3_local_e4m3h(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...],
+    query_block_mask: torch.Tensor | None,
+    kv_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> HeadScaledOperand | None:
+    """One-GPU GB10 delivery: run the joint sequence through gb10_sage_cake_attn writing
+    E4M3 rows directly into the out_proj operand; dense-attend any short padding segments."""
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.prepared_sage_attention import (
+        load_bsa_attn_sm120_blk64_sage_fwd,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
+        _MAX_ROUTED_BLOCK_PAIRS,
+        SUBBLOCK_SPARSE_BLOCK_SIZE,
+        SubBlockSparseAttentionImpl,
+    )
+
+    impl = attention._attention_impl
+    if (
+        not isinstance(impl, SubBlockSparseAttentionImpl)
+        or not impl.layer_enabled
+        or not impl._sm120_cake_direct_ready(q, k)
+        or impl.causal
+        or q.dtype != _BF16_DTYPE
+    ):
+        return None
+    if not impl._step_enabled() and impl.schedule.dense_compute_mode == "bf16":
+        return None
+    kernel = load_bsa_attn_sm120_blk64_sage_fwd()
+    if "out_e4m3" not in inspect.signature(kernel).parameters:
+        return None
+    segments = [
+        (a, b) for a, b in zip(cu_seqlens_host[:-1], cu_seqlens_host[1:]) if b > a
+    ]
+    shortest = impl.schedule.min_seq_len
+    if (
+        not segments
+        or len(segments) > 2
+        or segments[0][0] != 0
+        or segments[0][1] - segments[0][0] < shortest
+        or any(b - a >= shortest for a, b in segments[1:])
+    ):
+        return None
+    total, heads, dim = q.shape
+    used = segments[0][1]
+    blocks = -(-used // SUBBLOCK_SPARSE_BLOCK_SIZE)
+    if heads * blocks * blocks > _MAX_ROUTED_BLOCK_PAIRS:
+        return None
+    if impl._step_enabled() and query_block_mask is None:
+        raise ValueError(
+            "MiniMax H3 requires subblock_sparse_query_block_mask "
+            "when SubBlock sparse attention is active"
+        )
+    data = torch.empty(
+        (total, heads * dim), dtype=torch.float8_e4m3fn, device=q.device
+    )
+    table = torch.tensor([[data.data_ptr()], [heads * dim], [0]], dtype=torch.int64)
+    v_scale = impl.sparse_attention_e4m3(
+        q[:used].unsqueeze(0),
+        k[:used].unsqueeze(0),
+        v[:used].unsqueeze(0),
+        sparse_query_block_mask=query_block_mask,
+        out_e4m3=(table, used),
+        kv_stats=kv_stats,
+    )
+    peak = v_scale[0].amax(dim=-1)
+    scale = (peak * torch.full_like(peak, 2.25)) / torch.full_like(peak, 448.0)
+    head_scale = scale[:, None].expand(heads, -(-total // 512)).contiguous()
+    for a, b in segments[1:]:
+        tail = impl._dense_segment(
+            q[a:b].unsqueeze(0), k[a:b].unsqueeze(0), v[a:b].unsqueeze(0)
+        )[0]
+        data[a:b] = (
+            (tail.float() / scale[None, :, None])
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .reshape(b - a, -1)
+        )
+    if segments[-1][1] < total:
+        data[segments[-1][1] :].view(torch.uint8).zero_()
+    return HeadScaledOperand(data, head_scale)
+
+
 def _minimax_h3_attention_core_impl(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
@@ -1470,7 +1611,8 @@ def _minimax_h3_attention_core_impl(
     ring_active: bool = False,
     gate_compress: torch.Tensor | None = None,
     return_token_fp8: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    kv_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | HeadScaledOperand:
     """Dynamic varlen attention and Ulysses/Ring collectives.
 
     This is the narrow BCG break point: projections, normalization, RoPE,
@@ -1534,6 +1676,30 @@ def _minimax_h3_attention_core_impl(
             "non-uniform MiniMax-H3 RowPartition requires the GB10 head-group RDMA pipeline "
             "(equal-size Ulysses collectives cannot run with uneven shards)"
         )
+
+    if (
+        not ulysses_active
+        and not ring_active
+        and gate_compress is None
+        and return_token_fp8
+        and q.dtype == _BF16_DTYPE
+        and cu_seqlens_host is not None
+        and os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+        and attention._attention_backend_enum
+        is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+        and attention._out_proj_takes_head_scaled(q.shape[0])
+    ):
+        operand = _minimax_h3_local_e4m3h(
+            attention,
+            q,
+            k,
+            v,
+            cu_seqlens_host,
+            subblock_sparse_query_block_mask,
+            kv_stats=kv_stats,
+        )
+        if operand is not None:
+            return operand
 
     if (
         ulysses_active
@@ -1831,6 +1997,9 @@ class MiniMaxH3Attention(nn.Module):
             is_neox_style=True,
             use_precomputed_cache=False,
         )
+        # Cached [2, head_dim] FP32 q/k norm weights for the 1-GPU QKV norm+RoPE epilogue.
+        self._qkv_norm_weights: torch.Tensor | None = None
+        self._qkv_norm_weights_key: tuple | None = None
 
     def _set_attention_backend(self, backend) -> None:
         if (
@@ -2055,6 +2224,173 @@ class MiniMaxH3Attention(nn.Module):
         torch.mps.empty_cache()
         return out
 
+    def _qkv_epilogue_eligible(
+        self,
+        x_prequant: tuple[torch.Tensor, torch.Tensor] | None,
+        rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        ulysses_active: bool,
+        ring_active: bool,
+    ) -> bool:
+        """One-GPU GB10 delivery: fuse QKV GEMM + QK-RMSNorm + NeoX RoPE + live-row K/V stats."""
+        if not (
+            os.environ.get("SGLANG_H3_GB10_DELIVERY") == "1"
+            and x_prequant is not None
+            and rope_cache is not None
+            and not ulysses_active
+            and not ring_active
+            and self.hybrid is None
+            and self.to_gate_compress is None
+            and self._use_fused_qknorm_rope
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not (self.bcg_breakpoint and is_in_breakable_cuda_graph())
+            and self.head_dim == 128
+            and self.q_norm.eps == self.k_norm.eps
+            and self.q_norm.weight is not None
+            and self.k_norm.weight is not None
+            and getattr(self.qkv_proj, "bias", None) is None
+            and getattr(self.qkv_proj, "tp_size", 1) == 1
+            and not _accepts_mxfp8_input(self.qkv_proj)
+            and _accepts_token_fp8_input(self.qkv_proj)
+        ):
+            return False
+        values, scales = x_prequant
+        if (
+            not values.is_cuda
+            or torch.cuda.get_device_capability(values.device) != (12, 1)
+        ):
+            return False
+        _minimax_h3_bind_attention_backend(self, _BF16_DTYPE)
+        if (
+            self._attention_backend_enum
+            is not AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN
+            or self._attention_impl.schedule.compute_mode != "sage_fp8"
+        ):
+            return False
+        from sglang.kernels.ops.gemm.gb10_cute_fp8 import eligible
+
+        weight = self.qkv_proj.weight
+        weight_scale = getattr(self.qkv_proj, "weight_scale", None)
+        if weight_scale is None or weight.shape[1] != 3 * self.num_heads * self.head_dim:
+            return False
+        cos_sin_cache = rope_cache[0]
+        if cos_sin_cache.shape[-1] != 96:
+            return False
+        return eligible(
+            values,
+            weight,
+            scales.reshape(-1),
+            weight_scale.reshape(-1),
+            _BF16_DTYPE,
+        )
+
+    def _qkv_norm_rope_projection(
+        self,
+        x_prequant: tuple[torch.Tensor, torch.Tensor],
+        rope_cache: tuple[torch.Tensor, torch.Tensor],
+        *,
+        live_rows: int | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm_qkv_norm_rope
+
+        key = (
+            conditioning_weights_epoch(),
+            self.q_norm.weight.data_ptr(),
+            _tensor_version(self.q_norm.weight),
+            self.k_norm.weight.data_ptr(),
+            _tensor_version(self.k_norm.weight),
+        )
+        if self._qkv_norm_weights is None or self._qkv_norm_weights_key != key:
+            self._qkv_norm_weights = torch.stack(
+                [
+                    self.q_norm.weight.detach().float(),
+                    self.k_norm.weight.detach().float(),
+                ]
+            ).contiguous()
+            self._qkv_norm_weights_key = key
+        values, scales = x_prequant
+        cos, sin = _norm_rope_tables(rope_cache)
+        rows = values.shape[0]
+        qkv, partials, _ = fp8_cute_mm_qkv_norm_rope(
+            values,
+            self.qkv_proj.weight,
+            scales,
+            self.qkv_proj.weight_scale,
+            norm_weights=self._qkv_norm_weights,
+            cos=cos,
+            sin=sin,
+            heads=self.num_heads,
+            eps=(
+                self.q_norm.eps
+                if self.q_norm.eps is not None
+                else torch.finfo(_BF16_DTYPE).eps
+            ),
+            k_minmax=False,
+        )
+        heads = self.num_heads
+        if live_rows is not None and 0 < live_rows < rows:
+            full = live_rows // 128
+            k_sum = (
+                partials[: full * 4, :, 0].sum(dim=0)
+                if full > 0
+                else torch.zeros(
+                    (heads, self.head_dim), dtype=torch.float32, device=qkv.device
+                )
+            )
+            v_amax = (
+                partials[: full * 4, :, 1].amax(dim=0)
+                if full > 0
+                else torch.zeros(
+                    (heads, self.head_dim), dtype=torch.float32, device=qkv.device
+                )
+            )
+            if live_rows > full * 128:
+                kv = (
+                    qkv[full * 128 : live_rows, heads * self.head_dim :]
+                    .view(-1, 2, heads, self.head_dim)
+                    .float()
+                )
+                k_sum = k_sum + kv[:, 0].sum(dim=0)
+                v_amax = torch.maximum(v_amax, kv[:, 1].abs().amax(dim=0))
+            k_sum, v_amax = k_sum[None], v_amax[None]
+        else:
+            k_sum = partials[:, :, 0].sum(dim=0, keepdim=False)[None]
+            v_amax = partials[:, :, 1].amax(dim=0)[None]
+        return qkv, (k_sum, v_amax)
+
+    def _out_proj_takes_head_scaled(self, rows: int) -> bool:
+        from sglang.kernels.ops.gemm import gb10_cute_fp8 as g
+
+        weight = self.out_proj.weight
+        weight_scale = getattr(self.out_proj, "weight_scale", None)
+        return (
+            g.envs.SGLANG_ENABLE_GB10_CUTE_FP8_GEMM.get()
+            and rows >= g._MIN_M
+            and weight.is_cuda
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.ndim == 2
+            and (weight.shape[1], weight.shape[0]) in g._VARIANTS
+            and weight.stride() == (1, weight.shape[0])
+            and weight_scale is not None
+            and weight_scale.dtype == torch.float32
+            and weight_scale.device == weight.device
+            and weight_scale.is_contiguous()
+            and weight_scale.numel() == weight.shape[1]
+            and getattr(self.out_proj, "bias", None) is None
+            and getattr(self.out_proj, "tp_size", 1) == 1
+        )
+
+    def _out_proj_head_scaled(self, operand: HeadScaledOperand) -> torch.Tensor:
+        from sglang.kernels.ops.gemm.gb10_cute_fp8 import fp8_cute_mm_head_scaled
+
+        return fp8_cute_mm_head_scaled(
+            operand.data,
+            self.out_proj.weight,
+            operand.head_scale,
+            self.out_proj.weight_scale,
+        )
+
     def forward(
         self,
         x: torch.Tensor,
@@ -2095,6 +2431,7 @@ class MiniMaxH3Attention(nn.Module):
 
         total = x.shape[0]
         v_partials: torch.Tensor | None = None
+        kv_stats: tuple[torch.Tensor, torch.Tensor] | None = None
         qkv: torch.Tensor | None = None
         if (
             x_prequant is not None
@@ -2141,6 +2478,22 @@ class MiniMaxH3Attention(nn.Module):
                 )
                 if fused_qkv is not None:
                     qkv, v_partials = fused_qkv
+        elif self._qkv_epilogue_eligible(
+            x_prequant,
+            rope_cache,
+            ulysses_active=ulysses_active,
+            ring_active=ring_active,
+        ):
+            live_rows = None
+            if cu_seqlens_host:
+                for a, b in zip(cu_seqlens_host[:-1], cu_seqlens_host[1:]):
+                    if b > a:
+                        if a == 0:
+                            live_rows = b
+                        break
+            qkv, kv_stats = self._qkv_norm_rope_projection(
+                x_prequant, rope_cache, live_rows=live_rows
+            )
         if qkv is None:
             qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
@@ -2187,9 +2540,12 @@ class MiniMaxH3Attention(nn.Module):
                 and _accepts_token_fp8_input(self.out_proj)
             ),
             v_partials=v_partials,
+            kv_stats=kv_stats,
         )
         if not project_out:
             return out
+        if isinstance(out, HeadScaledOperand):
+            return self._out_proj_head_scaled(out)
         out, _ = self.out_proj(out)
         return out
 
@@ -2209,10 +2565,13 @@ class MiniMaxH3Attention(nn.Module):
         ring_active: bool,
         return_token_fp8: bool = False,
         v_partials: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim] or (fp8, scales)."""
+        kv_stats: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | HeadScaledOperand:
+        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim], (fp8, scales), or HeadScaledOperand."""
         total = x.shape[0]
-        if rope_cache is None:
+        if kv_stats is not None:
+            pass  # Q and K were normalized and rotated in _qkv_norm_rope_projection
+        elif rope_cache is None:
             q, k = _apply_qk_norm(
                 q,
                 k,
@@ -2311,11 +2670,17 @@ class MiniMaxH3Attention(nn.Module):
                 out = _minimax_h3_attention_core_bcg(self, q, k, v, **core_kwargs)
         else:
             out = _minimax_h3_attention_core_impl(
-                self, q, k, v, **core_kwargs, return_token_fp8=return_token_fp8
+                self,
+                q,
+                k,
+                v,
+                **core_kwargs,
+                return_token_fp8=return_token_fp8,
+                kv_stats=kv_stats,
             )
         return (
             out
-            if isinstance(out, tuple)
+            if isinstance(out, (tuple, HeadScaledOperand))
             else out.reshape(total, self.num_heads * self.head_dim)
         )
 
@@ -2592,6 +2957,8 @@ class MiniMaxH3DiTBlock(nn.Module):
             )
         )
         self.preserve_input_for_cache_dit = False
+        # Set by h3_cache_early_decision only on dynamic FBC steps; None otherwise.
+        self._cache_early_probe = None
         # Position in the model's block stack and shared handoff chain slot.
         self._stack_index = -1
         self._chain_slot: tuple[_ChainSlot, ...] = ()
@@ -2605,6 +2972,73 @@ class MiniMaxH3DiTBlock(nn.Module):
             and self.attn.hybrid is None
             and self.attn.to_gate_compress is None
         )
+
+    def _can_early_decide(self, x: torch.Tensor) -> bool:
+        """Single source of truth shared with h3_cache_early_decision.arm()."""
+        return (
+            self.preserve_input_for_cache_dit
+            and not self._takes_peer_partials(x)
+            and not _accepts_mxfp8_input(self.mlp.fc1)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and _accepts_token_fp8_input(self.mlp.fc1)
+            and x.is_cuda
+            and x.dtype == _BF16_DTYPE
+            and x.dim() == 2
+            and x.is_contiguous()
+        )
+
+    def _mlp_tail_two_batches(
+        self, x, h_token, gate_mlp, combined_indices, chain, probe, first: int
+    ) -> torch.Tensor:
+        q, s = h_token
+        rows = x.shape[0]
+        successor = chain[0].successor(chain[1]) if chain is not None else None
+        hand = successor is not None and successor[0]._norm1_rows_unread()
+        prequant = (
+            (
+                torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((rows, 1), dtype=torch.float32, device=x.device),
+            )
+            if hand
+            else None
+        )
+        for start, stop in ((0, first), (first, rows)):
+            h = self.mlp((q[start:stop], s[start:stop]))
+            part = x[start:stop]
+            indices = combined_indices[start:stop]
+            handed = None
+            if hand:
+                block, params = successor
+                handed = _gate_rmsnorm_token_fp8(
+                    part,
+                    gate_mlp,
+                    h,
+                    block.norm1,
+                    params[0],
+                    params[1],
+                    indices,
+                    allow_inplace=True,
+                    prequant_out=(prequant[0][start:stop], prequant[1][start:stop]),
+                )
+            if handed is None:
+                hand = False
+                out = _modulate_gate(part, gate_mlp, h, indices, dtype=_BF16_DTYPE)
+            else:
+                out = handed[0]
+            if out.data_ptr() != part.data_ptr():
+                part.copy_(out)
+            if start == 0:
+                probe.first_rows_done(x[:first])
+        probe.all_rows_done(x)
+        if hand:
+            chain[0].pending = (
+                chain[1] + 1,
+                x,
+                _tensor_version(x),
+                combined_indices,
+                prequant,
+            )
+        return x
 
     def forward(
         self,
@@ -2734,6 +3168,22 @@ class MiniMaxH3DiTBlock(nn.Module):
         )
         if gated is not None:
             x, h_token = gated
+            probe = self._cache_early_probe
+            if (
+                probe is not None
+                and self.preserve_input_for_cache_dit
+                and x.dim() == 2
+                and x.is_contiguous()
+            ):
+                from sglang.multimodal_gen.runtime.cache.h3_cache_early_decision import (
+                    first_batch_rows,
+                )
+
+                first = first_batch_rows(x.shape[0])
+                if first is not None:
+                    return self._mlp_tail_two_batches(
+                        x, h_token, gate_mlp, combined_indices, chain, probe, first
+                    )
             h = self.mlp(h_token)
             successor = chain[0].successor(chain[1]) if chain is not None else None
             if successor is not None and successor[0]._norm1_rows_unread():
@@ -3358,11 +3808,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             )
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
-        """Drop cached AdaLN plans after a weight swap; retarget the rebuild.
-
-        Cached plans are weight-derived values; keeping them after an update
-        silently serves the previous checkpoint's conditioning.
-        """
+        """Drop cached AdaLN plans and packed Q/K norm weights after a weight swap."""
+        for module in self.modules():
+            if isinstance(module, MiniMaxH3Attention):
+                module._qkv_norm_weights = None
+                module._qkv_norm_weights_key = None
         cache = self.adaln_cache
         if cache is None:
             return

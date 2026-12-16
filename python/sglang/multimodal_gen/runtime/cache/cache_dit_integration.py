@@ -6,6 +6,7 @@ This module provides helper functions to enable cache-dit acceleration
 on transformer modules in SGLang's modular pipeline architecture.
 """
 
+import math
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -63,6 +64,11 @@ def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Modul
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    context_manager = getattr(transformer, "_context_manager", None)
+    if getattr(context_manager, "_sglang_h3_early_decision", False):
+        from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
+
+        h3_cache_early_decision.uninstall(context_manager)
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
     cache_dit.disable_cache(target)
     if target is not transformer:
@@ -141,39 +147,41 @@ def _patch_cache_dit_similarity():
                 prefix=prefix,
             )
 
-        # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
-        condition_thresh = self.get_important_condition_threshold()
-        if condition_thresh > 0.0:
-            raw_diff = (t1 - t2).abs()
-            token_m_df = raw_diff.mean(dim=-1)
-            token_m_t1 = t1.abs().mean(dim=-1)
-            token_diff = token_m_df / token_m_t1
-            condition = token_diff > condition_thresh
-            if condition.sum() > 0:
-                condition = condition.unsqueeze(-1).expand_as(raw_diff)
-                mean_diff = raw_diff[condition].mean()
-                mean_t1 = t1[condition].abs().mean()
-            else:
-                mean_diff = (t1 - t2).abs().mean()
-                mean_t1 = t1.abs().mean()
-        else:
-            mean_diff = (t1 - t2).abs().mean()
-            mean_t1 = t1.abs().mean()
+        if (
+            getattr(self, "_sglang_h3_early_decision", False)
+            and tp_sp_group is None
+            and tp_group is None
+            and sp_group is not None
+            and _host_similarity_group(target_group) is not None
+        ):
+            from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
 
+            probe = h3_cache_early_decision.take(t1)
+            if probe is not None:
+                hit, diff = probe.decide(threshold)
+                self.add_residual_diff(diff)
+                return hit
+
+        # Adapted from https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_manager.py#L495-L523
         from sglang.multimodal_gen.runtime.models.dits.minimax_h3_row_partition import (
             active_row_partition,
         )
 
+        condition_thresh = self.get_important_condition_threshold()
         row_partition = active_row_partition()
         if row_partition is not None and not row_partition.uniform():
-            if condition_thresh > 0:
+            if condition_thresh > 0.0:
+                raw_diff = (t1 - t2).abs()
+                token_m_df = raw_diff.mean(dim=-1)
+                token_m_t1 = t1.abs().mean(dim=-1)
+                token_diff = token_m_df / token_m_t1
                 condition = token_diff > condition_thresh
                 if condition.sum() > 0:
                     condition = condition.unsqueeze(-1).expand_as(raw_diff)
                     sum_diff = raw_diff[condition].sum(dtype=torch.float32)
                     sum_t1 = t1[condition].abs().sum(dtype=torch.float32)
                 else:
-                    sum_diff = (t1 - t2).abs().sum(dtype=torch.float32)
+                    sum_diff = raw_diff.sum(dtype=torch.float32)
                     sum_t1 = t1.abs().sum(dtype=torch.float32)
             else:
                 sum_diff = (t1 - t2).abs().sum(dtype=torch.float32)
@@ -188,6 +196,23 @@ def _patch_cache_dit_similarity():
             diff = (values[0] / values[1]).item()
             self.add_residual_diff(diff)
             return diff < threshold
+
+        if condition_thresh > 0.0:
+            raw_diff = (t1 - t2).abs()
+            token_m_df = raw_diff.mean(dim=-1)
+            token_m_t1 = t1.abs().mean(dim=-1)
+            token_diff = token_m_df / token_m_t1
+            condition = token_diff > condition_thresh
+            if condition.sum() > 0:
+                condition = condition.unsqueeze(-1).expand_as(raw_diff)
+                mean_diff = raw_diff[condition].mean()
+                mean_t1 = t1[condition].abs().mean()
+            else:
+                mean_diff = raw_diff.mean()
+                mean_t1 = t1.abs().mean()
+        else:
+            mean_diff = (t1 - t2).abs().mean()
+            mean_t1 = t1.abs().mean()
 
         cpu_group = _host_similarity_group(target_group)
         if cpu_group is not None:
@@ -757,8 +782,89 @@ def enable_cache_on_transformer(
         if context_manager is not None:
             # The DiT group spans the CFG ranks (and any TP ranks within them).
             context_manager._sglang_tp_sp_group = get_dit_group()
+    elif (
+        parallelism_config is not None
+        and tp_group is None
+        and _is_dynamic_fbc_config(config)
+    ):
+        _install_early_decision(transformer)
 
     return transformer
+
+
+def _is_dynamic_fbc_fields(
+    fn_blocks: int,
+    threshold: float,
+    mask: object,
+    policy: object,
+) -> bool:
+    if fn_blocks != 1:
+        return False
+    if not (math.isfinite(threshold) and threshold > 0.0):
+        return False
+    if mask and policy == "static":
+        return False
+    return True
+
+
+def _is_dynamic_fbc_config(config: CacheDitConfig) -> bool:
+    """True only for dynamic First-Block Cache (Fn=1, finite threshold>0, not a static SCM mask)."""
+    if not config.enabled:
+        return False
+    return _is_dynamic_fbc_fields(
+        config.Fn_compute_blocks,
+        float(config.residual_diff_threshold),
+        config.steps_computation_mask,
+        config.steps_computation_policy,
+    )
+
+
+def _effective_context_is_dynamic_fbc(context_manager) -> bool:
+    """Inspect refreshed context configs directly so inherited static masks are never misclassified."""
+    registry = getattr(context_manager, "_cached_context_manager", None)
+    contexts = list(registry.values()) if isinstance(registry, dict) and registry else []
+    if not contexts and hasattr(context_manager, "get_context"):
+        ctx = context_manager.get_context()
+        if ctx is not None:
+            contexts = [ctx]
+    if not contexts:
+        return False
+    for ctx in contexts:
+        cc = getattr(ctx, "cache_config", None)
+        if cc is None:
+            return False
+        if not _is_dynamic_fbc_fields(
+            int(getattr(cc, "Fn_compute_blocks", 0)),
+            float(getattr(cc, "residual_diff_threshold", 0.0)),
+            getattr(cc, "steps_computation_mask", None),
+            getattr(cc, "steps_computation_policy", None),
+        ):
+            return False
+    return True
+
+
+def _install_early_decision(transformer: torch.nn.Module) -> None:
+    """Install spark_rdma early residual-diff decision for MiniMax-H3 dynamic FBC."""
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import get_sp_group
+    from sglang.multimodal_gen.runtime.distributed.spark_collectives import nccl_free
+
+    context_manager = getattr(transformer, "_context_manager", None)
+    if context_manager is None or not nccl_free() or get_tp_world_size() != 1:
+        return
+    coordinator = get_sp_group()
+    if coordinator is None or coordinator.world_size not in (2, 4, 8):
+        return
+    from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
+
+    if not any(
+        hasattr(module, "_cache_early_probe") for module in transformer.modules()
+    ):
+        return
+    wrapped = h3_cache_early_decision.install(context_manager, coordinator)
+    logger.info(
+        "Cache-DiT: early residual-diff decision over spark_rdma (%d block classes wrapped now)",
+        wrapped,
+    )
 
 
 def enable_cache_on_dual_transformer(
@@ -996,6 +1102,25 @@ def refresh_context_on_transformer(
         ),
         verbose=verbose,
     )
+    context_manager = getattr(transformer, "_context_manager", None)
+    if context_manager is not None:
+        was_early = getattr(context_manager, "_sglang_h3_early_decision", False)
+        sp_only = (
+            getattr(context_manager, "_sglang_sp_group", None) is not None
+            and getattr(context_manager, "_sglang_tp_group", None) is None
+            and getattr(context_manager, "_sglang_tp_sp_group", None) is None
+        )
+        if sp_only and _effective_context_is_dynamic_fbc(context_manager):
+            if was_early:
+                from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
+
+                h3_cache_early_decision.clear_pending()
+            else:
+                _install_early_decision(transformer)
+        elif was_early:
+            from sglang.multimodal_gen.runtime.cache import h3_cache_early_decision
+
+            h3_cache_early_decision.uninstall(context_manager)
     logger.debug(f"cache-dit refreshed on transformer (steps={num_inference_steps})")
 
 

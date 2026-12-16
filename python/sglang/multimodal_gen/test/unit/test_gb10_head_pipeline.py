@@ -73,9 +73,10 @@ def test_band_order_and_slot_specs_geometry():
     assert order[:8] == [0, 7, 14, 21, 28, 35, 42, 49]
 
     specs = ghp.slot_specs(8, (4736, 56, 128))
-    assert len(specs) == 15  # 7 input + 7 output + 1 stats
+    assert len(specs) == 16  # 7 input + 7 output + 1 stats + 1 control
     assert all(op == "all_to_all" for _, op in specs[:14])
     assert specs[14] == (56 * (6 * 128 + 2) * 4, "all_gather")
+    assert specs[15] == (8, "all_gather")
     assert all(n % 128 == 0 for n, _ in specs[:7])
     assert all(n == 4736 * 128 * 2 for n, _ in specs[7:14])
 

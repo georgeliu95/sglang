@@ -66,3 +66,36 @@ def test_falls_back_when_package_missing_or_unimportable(monkeypatch):
         assert psa.load_bsa_attn_sm120_blk64_sage_fwd() is fi_kernel
     finally:
         _clear_cache()
+
+
+def test_quantize_sage_kv_with_stats_matches_flashinfer_quantizer(monkeypatch):
+    """_quantize_sage_kv_with_stats produces the same K/V quantization as quantize_sage_qkv_sm120."""
+    import pytest
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (12, 0),
+        (12, 1),
+    ):
+        pytest.skip("requires SM120/SM121 CUDA device")
+    monkeypatch.setenv("SGLANG_H3_GB10_DELIVERY", "1")
+
+    from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse_attn import (
+        _load_sm120_sage_ops,
+        _quantize_sage_kv_with_stats,
+    )
+
+    quantize_qkv = _load_sm120_sage_ops()[0]
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    q = torch.randn((1, 4, 260, 128), device="cuda", generator=gen, dtype=torch.bfloat16)
+    k = torch.randn((1, 4, 260, 128), device="cuda", generator=gen, dtype=torch.bfloat16)
+    v = torch.randn((1, 4, 260, 128), device="cuda", generator=gen, dtype=torch.bfloat16)
+    _, ki_ref, vf_ref, _, ks_ref, vs_ref = quantize_qkv(q, k, v)
+    k_sum = k.float().sum(dim=2)
+    v_amax = v.float().abs().amax(dim=2)
+    res = _quantize_sage_kv_with_stats(k, v, k_sum, v_amax)
+    assert res is not None
+    ki, vf, ks, vs = res
+    assert torch.equal(vs, vs_ref)
+    assert torch.equal(vf.view(torch.uint8), vf_ref.view(torch.uint8))
+    assert (ki.int() - ki_ref.int()).abs().max().item() <= 1
+    assert torch.allclose(ks, ks_ref, rtol=2e-2, atol=1e-4)

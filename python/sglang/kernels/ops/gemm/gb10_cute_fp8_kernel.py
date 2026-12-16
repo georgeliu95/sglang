@@ -144,7 +144,18 @@ class Sm120RowwiseGemmKernel:
         v_amax_start: int = 0,
         fp16_bias_swiglu: bool = False,
         has_bias: bool = True,
+        head_scales: bool = False,
+        head_scale_rows: int = 1,
     ):
+        # Optional head-block A scales (e.g. per 512 tokens x 128-col attention head):
+        # passed in the scale_a slot as [K / 128, ceil(M / head_scale_rows)] FP32.
+        self.head_scales = head_scales
+        self.head_scale_rows = head_scale_rows
+        if head_scales:
+            assert tuple(tile_shape_mnk) == (256, 192, 64) and mma_warps == 8, "Head scales assume tile256x192x64 and atom4x2"
+            assert not promote_each_tile and not write_raw and not native_mma and not swiglu and not fp16_bias_swiglu and v_amax_start == 0
+            assert stage_scales, "Head scales feed the epilogue through the staged row scales"
+            assert head_scale_rows % tile_shape_mnk[0] == 0 and head_scale_rows & (head_scale_rows - 1) == 0, "Row blocks: a power of two covering whole M tiles"
         # SwiGLU epilogue for fc1 with B's columns in [gate 32 | up 32] blocks: epilogue job (m, 2k) holds gate columns and
         # job (m, 2k + 1) the matching up columns in the same registers of the same thread, which forms
         # bf16(bf16(silu(g)) * u) (g, u the BF16 outputs the plain epilogue writes) itself. C is [M, N / 2] (256 x 96
@@ -842,6 +853,11 @@ class Sm120RowwiseGemmKernel:
 
             num_k_blocks = cute.size(tCrA, mode=[2])
 
+            if cutlass.const_expr(self.head_scales):
+                # [0]: scale of the K block being accumulated, [1]: the next one (prefetched a block ahead).
+                head_pair = cute.make_rmem_tensor((2,), cutlass.Float32)
+                head_count = k_tile_cnt // 2  # 128 columns of K per scale block, 64 per k tile
+
             # ///////////////////////////////////////////////////////////////////////////////
             # Copy Atom A/B retiling for TMA load A/B
             # ///////////////////////////////////////////////////////////////////////////////
@@ -891,6 +907,10 @@ class Sm120RowwiseGemmKernel:
                 accumulators.fill(0.0)
                 if cutlass.const_expr(self.promote_each_tile):
                     accum_sum.fill(0.0)
+                if cutlass.const_expr(self.head_scales):
+                    head_block = tile_coord_mnl[0] * self.tile_shape_mnk[0] // self.head_scale_rows
+                    head_pair[0] = scale_a[0, head_block]
+                    head_pair[1] = scale_a[1, head_block]
 
                 # /////////////////////////////////////////////////////////////////////////////
                 #  Pipelined MAINLOOP
@@ -934,6 +954,15 @@ class Sm120RowwiseGemmKernel:
                 )
 
                 for k_tile in range(0, k_tile_cnt - 1, 1, unroll=1):
+                    if cutlass.const_expr(self.head_scales):
+                        if k_tile > 0:
+                            if k_tile % 2 == 0:
+                                head_ratio_now = head_pair[0] / head_pair[1]
+                                accumulators.store(accumulators.load() * head_ratio_now)
+                                head_pair[0] = head_pair[1]
+                                head_next = k_tile // 2 + 1
+                                if head_next < head_count:
+                                    head_pair[1] = scale_a[head_next, head_block]
                     # unroll the loop
                     for k_block_idx in cutlass.range_constexpr(num_k_blocks):
                         k_block_next = (
@@ -1524,7 +1553,14 @@ class Sm120RowwiseGemmKernel:
                                 scale_tile_coord, tile_sched_params.problem_shape_ntile_mnl
                             )
                         scale_pipeline.producer_acquire(scale_producer_state)
-                        if cutlass.const_expr(not self.fp16_bias_swiglu):
+                        if cutlass.const_expr(self.head_scales):
+                            last_scale = scale_a[
+                                cute.size(scale_a, mode=[0]) - 1,
+                                scale_tile_coord[0] * self.tile_shape_mnk[0] // self.head_scale_rows,
+                            ]
+                            for scale_j in cutlass.range_constexpr(self.tile_shape_mnk[0] // self.num_threads_per_warp):
+                                sScale[scale_lane + self.num_threads_per_warp * scale_j] = last_scale
+                        elif cutlass.const_expr(not self.fp16_bias_swiglu):
                             for scale_j in cutlass.range_constexpr(self.tile_shape_mnk[0] // self.num_threads_per_warp):
                                 scale_row = scale_lane + self.num_threads_per_warp * scale_j
                                 scale_row_global = scale_tile_coord[0] * self.tile_shape_mnk[0] + scale_row
